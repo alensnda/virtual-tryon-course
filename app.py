@@ -85,6 +85,41 @@ def _decode(data: bytes):
     return cv2.imdecode(arr, cv2.IMREAD_COLOR)
 
 
+MAX_IMAGE_BYTES = 15 * 1024 * 1024      # 单张图片上限 15 MB
+MAX_STRIDE = 10                          # 视频帧间隔上限
+_CHUNK = 1024 * 1024
+
+
+async def _read_limited(upload: UploadFile, limit: int) -> bytes | None:
+    """分块读取上传体，超过上限立刻放弃，返回 None。"""
+    size = getattr(upload, "size", None)
+    if isinstance(size, int) and size > limit:
+        return None
+    chunks, total = [], 0
+    while True:
+        chunk = await upload.read(_CHUNK)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            return None
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _sniff_image(head: bytes) -> bool:
+    """按文件头判断是否为可解码的位图，不依赖客户端给的 content-type。"""
+    if head.startswith(b"\xff\xd8\xff"):                  # JPEG
+        return True
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):             # PNG
+        return True
+    if head.startswith(b"BM"):                            # BMP
+        return True
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":      # WebP
+        return True
+    return False
+
+
 def _flags(form):
     return {
         "auto_gain": form.get("auto_gain", "1") == "1",
@@ -103,7 +138,15 @@ async def api_tryon(
     show_skeleton: str = Form("0"),
     show_mask: str = Form("0"),
 ):
-    data = await image.read()
+    data = await _read_limited(image, MAX_IMAGE_BYTES)
+    if data is None:
+        return JSONResponse(
+            {"error": f"图片超过 {MAX_IMAGE_BYTES // (1024 * 1024)} MB 上限，请压缩后再试"},
+            status_code=413,
+        )
+    if len(data) < 12 or not _sniff_image(data[:12]):
+        return JSONResponse({"error": "仅支持 JPG / PNG / BMP / WebP 图片"}, status_code=415)
+
     bgr = _decode(data)
     if bgr is None:
         return JSONResponse({"error": "无法解析该图片"}, status_code=400)
@@ -196,6 +239,13 @@ async def api_video(
     multi: str = Form("0"),
 ):
     data = await video.read()
+    try:
+        requested = int(str(stride).strip())
+    except (TypeError, ValueError):
+        return JSONResponse({"error": "帧间隔必须是整数"}, status_code=400)
+    # 上限保护：间隔过大时绝大多数帧会复用同一结果，输出近似静止画面
+    effective = max(1, min(requested, MAX_STRIDE))
+
     job_id = uuid.uuid4().hex[:10]
     tmp = os.path.join(OUT, f"upload_{job_id}.mp4")
     with open(tmp, "wb") as f:
@@ -203,15 +253,19 @@ async def api_video(
 
     opts = _flags({"auto_gain": auto_gain, "multi": multi})
     jobs[job_id] = {"status": "running", "progress": 0.0, "processed": 0,
-                    "started": time.time()}
+                    "started": time.time(), "stride": effective}
     if len(jobs) > MAX_JOBS:
         for old in sorted(jobs, key=lambda k: jobs[k].get("started", 0))[: len(jobs) - MAX_JOBS]:
             if old != job_id:
                 jobs.pop(old, None)
     threading.Thread(target=_process_video,
-                     args=(job_id, tmp, garment, opts, max(1, int(stride))),
+                     args=(job_id, tmp, garment, opts, effective),
                      daemon=True).start()
-    return {"job_id": job_id}
+
+    resp = {"job_id": job_id, "stride": effective, "requested_stride": requested}
+    if effective != requested:
+        resp["notice"] = f"帧间隔已从 {requested} 限制为 {MAX_STRIDE}，否则几乎不会处理任何帧"
+    return resp
 
 
 @app.get("/api/job/{job_id}")

@@ -286,8 +286,11 @@ async function runVideo() {
   fd.append("multi", o.multi ? "1" : "0");
 
   try {
-    const { job_id } = await (await fetch("/api/video", { method: "POST", body: fd })).json();
-    await pollJob(job_id);
+    const res = await fetch("/api/video", { method: "POST", body: fd });
+    const payload = await res.json();
+    if (payload.error) throw new Error(payload.error);
+    if (payload.notice) $("vHint").textContent = payload.notice;
+    await pollJob(payload.job_id);
   } catch (e) {
     alert("处理失败：" + e.message);
   } finally {
@@ -426,10 +429,15 @@ function metricHtml(items) {
 
 function showMetrics(info) {
   const c = info.confidence;
-  $("stageActions").innerHTML =
-    `<span class="chip">人数 <b>${info.persons}</b></span>
-     <span class="chip">${info.size[0]}×${info.size[1]}</span>
-     <span class="chip">${info.gain.gain ? "已自动增益" : "无需增益"}</span>`;
+  const chips = [
+    `<span class="chip">人数 <b>${info.persons}</b></span>`,
+    `<span class="chip">${info.size[0]}×${info.size[1]}</span>`,
+    `<span class="chip">${info.gain.gain ? "已自动增益" : "无需增益"}</span>`,
+  ];
+  if (info.multi && info.multi.requested && info.multi.detected < 2) {
+    chips.push(`<span class="chip" title="${info.multi.note || ""}">多人未生效 · 已按单人</span>`);
+  }
+  $("stageActions").innerHTML = chips.join("");
 
   if (info.persons === 0) {
     $("stageBody").innerHTML = `<div class="empty">

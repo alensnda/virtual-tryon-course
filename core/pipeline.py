@@ -97,6 +97,30 @@ class TryOnEngine:
         m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, k)
         return m
 
+    def person_mask_in_box(self, bgr: np.ndarray, box, pad_ratio: float = 0.06) -> np.ndarray:
+        """只在个体框内做分割，框外强制为 0。
+
+        多人时用它可以避免服装按到旁边那个人身上（整图分割只区分人/背景，
+        不区分是谁）。
+        """
+        h, w = bgr.shape[:2]
+        x0, y0, x1, y1 = [int(v) for v in box]
+        pad = int(pad_ratio * max(x1 - x0, y1 - y0))
+        x0 = max(0, x0 - pad); y0 = max(0, y0 - pad)
+        x1 = min(w, x1 + pad); y1 = min(h, y1 + pad)
+        out = np.zeros((h, w), np.float32)
+        if x1 - x0 < 16 or y1 - y0 < 16:
+            return out
+
+        crop = bgr[y0:y1, x0:x1]
+        res = self.seg.process(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB))
+        m = res.segmentation_mask
+        if m is None:
+            return out
+        m = np.clip((m.astype(np.float32) - 0.32) / 0.40, 0.0, 1.0)
+        out[y0:y1, x0:x1] = cv2.GaussianBlur(m, (0, 0), 1.2)
+        return out
+
     # ------------------------------------------------------------------ 人体
     def _pose_on(self, img_bgr, fast: bool = False):
         net = self.pose_fast if fast else self.pose
@@ -105,7 +129,8 @@ class TryOnEngine:
             return None
         return res.pose_landmarks.landmark
 
-    def detect_people(self, img: np.ndarray, multi: bool = False, fast: bool = False):
+    def detect_people(self, img: np.ndarray, multi: bool = False, fast: bool = False,
+                      mask: np.ndarray | None = None):
         """返回 [{landmarks: [(x,y,vis)...], box: (x0,y0,x1,y1)}]"""
         h, w = img.shape[:2]
         people = []
@@ -137,6 +162,28 @@ class TryOnEngine:
                     continue
                 pts = [(lm.x * (x1 - x0) + x0, lm.y * (y1 - y0) + y0, lm.visibility) for lm in lms]
                 people.append({"landmarks": pts, "box": (x0, y0, x1, y1)})
+
+            # HOG 只认全身直立行人，半身合影常常只得 0~1 人；
+            # 此时用前景掩码的列投影把画面切成若干竖条来补足候选。
+            if len(people) < 2 and mask is not None:
+                for bx in self._split_candidates(mask):
+                    if len(people) >= self.max_people:
+                        break
+                    if any(self._iou(bx, p["box"]) > 0.35 for p in people):
+                        continue
+                    x0, y0, x1, y1 = bx
+                    pad = int(0.05 * (y1 - y0))
+                    x0 = max(0, x0 - pad); y0 = max(0, y0 - pad)
+                    x1 = min(w, x1 + pad); y1 = min(h, y1 + pad)
+                    crop = img[y0:y1, x0:x1]
+                    if crop.size == 0 or y1 - y0 < 40:
+                        continue
+                    lms = self._pose_on(crop, fast)
+                    if not lms:
+                        continue
+                    pts = [(lm.x * (x1 - x0) + x0, lm.y * (y1 - y0) + y0, lm.visibility) for lm in lms]
+                    people.append({"landmarks": pts, "box": (x0, y0, x1, y1)})
+
             if people:
                 self._last_people = len(people)
                 return people
@@ -150,6 +197,58 @@ class TryOnEngine:
             people.append({"landmarks": pts, "box": box})
         self._last_people = len(people)
         return people
+
+    @staticmethod
+    def _iou(a, b) -> float:
+        ax0, ay0, ax1, ay1 = a
+        bx0, by0, bx1, by1 = b
+        iw = max(0, min(ax1, bx1) - max(ax0, bx0))
+        ih = max(0, min(ay1, by1) - max(ay0, by0))
+        inter = iw * ih
+        union = (ax1 - ax0) * (ay1 - ay0) + (bx1 - bx0) * (by1 - by0) - inter + 1e-6
+        return inter / union
+
+    def _split_candidates(self, mask: np.ndarray, min_ratio: float = 0.10,
+                          gap_ratio: float = 0.02):
+        """按前景掩码的列投影切出若干个竖直条带，作为多人候选框。
+
+        HOG 对半身、坐姿、近景几乎不响应，这里用连通的前景列区间粗分人体，
+        对并肩站立的合影最有效。
+        """
+        h, w = mask.shape[:2]
+        col = (mask > 0.5).sum(axis=0).astype(np.float32)
+        if col.max() <= 0:
+            return []
+        col = cv2.GaussianBlur(col.reshape(1, -1), (0, 0), max(2, w // 120)).ravel()
+
+        active = col > col.max() * 0.18
+        segs: list[list[int]] = []
+        start = None
+        for x, flag in enumerate(active):
+            if flag and start is None:
+                start = x
+            elif not flag and start is not None:
+                segs.append([start, x]); start = None
+        if start is not None:
+            segs.append([start, w])
+
+        gap = max(2, int(gap_ratio * w))
+        merged: list[list[int]] = []
+        for seg in segs:
+            if merged and seg[0] - merged[-1][1] <= gap:
+                merged[-1][1] = seg[1]
+            else:
+                merged.append([seg[0], seg[1]])
+
+        out = []
+        for x0, x1 in merged:
+            if x1 - x0 < min_ratio * w:
+                continue
+            rows = np.where((mask[:, x0:x1] > 0.5).any(axis=1))[0]
+            if rows.size == 0:
+                continue
+            out.append((int(x0), int(rows.min()), int(x1), int(rows.max()) + 1))
+        return out
 
     @staticmethod
     def _nms(cands, thr):
@@ -199,6 +298,10 @@ class TryOnEngine:
                 up = -up
 
         neck = mid_sh + up * 0.20 * sw
+        if V[NOSE] > 0.3:
+            # 用鼻尖到肩线的距离约束领口位置，避免近景特写时领口跑到脸上
+            face_d = float(np.linalg.norm(mid_sh - P[NOSE]))
+            neck = mid_sh + up * min(0.40 * face_d, 0.22 * sw)
 
         def sleeve(sh, elbow, wrist, v_el, v_wr, side):
             d_wr = wrist - sh
@@ -245,7 +348,11 @@ class TryOnEngine:
         fast = bool(opts.get("fast", False))
         h, w = img.shape[:2]
         mask = self.person_mask(img)
-        people = self.detect_people(img, multi=bool(opts.get("multi", False)), fast=fast)
+        people = self.detect_people(img, multi=bool(opts.get("multi", False)),
+                                    fast=fast, mask=mask)
+        multi_info = {"requested": bool(opts.get("multi", False)), "detected": len(people)}
+        if multi_info["requested"] and len(people) < 2:
+            multi_info["note"] = "未找到第二个人，已按单人处理"
 
         result = img.astype(np.float32).copy()
         canvas = img.astype(np.float32).copy()
@@ -259,6 +366,9 @@ class TryOnEngine:
             vis = [p[2] for p in pts]
             dst, sw, lat, up, mid_sh = self._anchors(pts, w, h)
 
+            # 多人时按个体框单独分割，避免服装越界贴到旁人身上
+            pmask = self.person_mask_in_box(img, person["box"]) if len(people) > 1 else mask
+
             pad = 0.35 * sw
             bbox = (dst[:, 0].min() - pad, dst[:, 1].min() - pad,
                     dst[:, 0].max() + pad, dst[:, 1].max() + pad)
@@ -268,11 +378,14 @@ class TryOnEngine:
                 continue
 
             alpha = (alpha / 255.0).astype(np.float32)
-            alpha = (alpha * mask).astype(np.float32)  # 不画到背景上
+            alpha = (alpha * pmask).astype(np.float32)  # 不画到背景上
             alpha = (alpha * self._body_region((h, w), dst, sw)).astype(np.float32)
             # 颈部以上不覆盖（保护脸与头发）
             neck_y = float(dst[2][1])
-            cut = np.clip((np.arange(h, dtype=np.float32)[:, None] - (neck_y - 0.06 * sw)) / (0.04 * sw + 1e-6), 0, 1)
+            nose_y = float(pts[NOSE][1]) if vis[NOSE] > 0.3 else neck_y - 0.55 * sw
+            margin = 0.18 * max(1.0, neck_y - nose_y)
+            cut_base = neck_y - margin
+            cut = np.clip((np.arange(h, dtype=np.float32)[:, None] - cut_base) / (0.04 * sw + 1e-6), 0, 1)
             alpha = (alpha * cut).astype(np.float32)
             if fast:
                 alpha = cv2.GaussianBlur(alpha, (0, 0), 1.0)
@@ -280,7 +393,7 @@ class TryOnEngine:
                 alpha = cv2.bilateralFilter(np.ascontiguousarray(alpha), 7, 45, 45)
                 alpha = cv2.GaussianBlur(alpha, (0, 0), 1.1)
 
-            color = color if fast else self._harmonize(color, alpha, canvas, mask)
+            color = color if fast else self._harmonize(color, alpha, canvas, pmask)
 
             # 服装在身体上的投影阴影，减轻“贴纸感”
             shadow = cv2.GaussianBlur(np.roll(alpha, 9, axis=0), (0, 0), 11)
@@ -305,12 +418,14 @@ class TryOnEngine:
             pose_conf = float(np.mean([vis[i] for i in need]))
             solid = float((alpha > 0.5).sum() / max(1, (alpha > 0.02).sum()))
             # 真正有意义的指标：服装实际落在人体上的比例
-            on_body = float(((alpha > 0.5) & (mask > 0.5)).sum() / max(1, (alpha > 0.5).sum()))
+            on_body = float(((alpha > 0.5) & (pmask > 0.5)).sum() / max(1, (alpha > 0.5).sum()))
             info_people.append({
                 "pose_conf": round(pose_conf, 3),
                 "coverage": round(on_body, 3),
                 "solidity": round(solid, 3),
                 "shoulder_px": round(sw, 1),
+                # 肩宽占图像短边的比例，用于与分辨率无关的尺度评价
+                "scale_ratio": round(sw / max(1.0, float(min(w, h))), 4),
             })
 
         result = np.clip(result, 0, 255).astype(np.uint8)
@@ -325,6 +440,7 @@ class TryOnEngine:
         return result, {
             "confidence": conf,
             "persons": len(people),
+            "multi": multi_info,
             "persons_detail": info_people,
             "gain": gain_info,
             "ms": ms,
@@ -390,7 +506,9 @@ class TryOnEngine:
             return {"overall": 0.0, "pose": 0.0, "fit": 0.0, "coverage": 0.0, "level": "未检出人体"}
         pose = float(np.mean([d["pose_conf"] for d in detail]))
         cover = float(np.mean([d["coverage"] for d in detail]))
-        fit = float(np.mean([min(1.0, d["shoulder_px"] / 120.0) for d in detail]))
+        # 尺度项按“肩宽/图像短边”的比例评价，保证同一构图换分辨率得分不变；
+        # 0.20 视为构图合理，低于该值（人太远）线性扣分。
+        fit = float(np.mean([min(1.0, d.get("scale_ratio", 0.0) / 0.20) for d in detail]))
         overall = 0.55 * pose + 0.30 * cover + 0.15 * fit
         level = "高" if overall >= 0.75 else ("中" if overall >= 0.5 else "低")
         return {
