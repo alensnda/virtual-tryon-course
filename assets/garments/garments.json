@@ -1,0 +1,104 @@
+{
+  "anchors": {
+    "L_SH": [
+      362,
+      206
+    ],
+    "R_SH": [
+      150,
+      206
+    ],
+    "NECK": [
+      256,
+      180
+    ],
+    "CHEST": [
+      256,
+      400
+    ],
+    "L_SLEEVE": [
+      436,
+      436
+    ],
+    "R_SLEEVE": [
+      76,
+      436
+    ],
+    "L_MID": [
+      412,
+      310
+    ],
+    "R_MID": [
+      100,
+      310
+    ],
+    "L_HEM": [
+      352,
+      655
+    ],
+    "R_HEM": [
+      160,
+      655
+    ],
+    "HEM_MID": [
+      256,
+      655
+    ]
+  },
+  "garments": [
+    {
+      "id": "guard",
+      "name": "通用安保制服",
+      "tag": "深藏青 · 肩章",
+      "desc": "虚构通用安保款式，深藏青底、金属扣与肩章，含反光条。",
+      "file": "guard.png",
+      "thumb": "guard_thumb.jpg",
+      "accent": "#2b3a55"
+    },
+    {
+      "id": "fire",
+      "name": "通用应急救援服",
+      "tag": "橙红 · 高亮反光",
+      "desc": "虚构通用救援款式，橙红主色配双道高亮反光条。",
+      "file": "fire.png",
+      "thumb": "fire_thumb.jpg",
+      "accent": "#c2542c"
+    },
+    {
+      "id": "traffic",
+      "name": "通用交通协管服",
+      "tag": "荧光黄绿 · 反光",
+      "desc": "虚构通用协管款式，荧光黄绿底、灰色反光带。",
+      "file": "traffic.png",
+      "thumb": "traffic_thumb.jpg",
+      "accent": "#bac64a"
+    },
+    {
+      "id": "medic",
+      "name": "通用医护白袍",
+      "tag": "米白 · 内领蓝",
+      "desc": "虚构通用医护款式，浅色长袍配蓝色内领，用于浅色图像检测演示。",
+      "file": "medic.png",
+      "thumb": "medic_thumb.jpg",
+      "accent": "#f0f2f5"
+    },
+    {
+      "id": "legal",
+      "name": "通用律政正装",
+      "tag": "炭黑 · 领带",
+      "desc": "虚构通用正装款式，炭黑西装 + 酒红领带。",
+      "file": "legal.png",
+      "thumb": "legal_thumb.jpg",
+      "accent": "#262a34"
+    },
+    {
+      "id": "ceremony",
+      "name": "通用礼宾制服",
+      "tag": "墨绿 · 金色滚边",
+      "desc": "虚构通用礼宾款式，墨绿底配金色滚边与胸标。",
+      "file": "ceremony.png",
+      "thumb": "ceremony_thumb.jpg",
+      "accent": "#2f4a3c"
+    }
+  ]
+}

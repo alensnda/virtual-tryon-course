@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>虚拟试衣 · 职业换装</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/web/style.css" />
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="mark"></span>
+    <div>
+      <h1>虚拟试衣 · 职业换装</h1>
+      <p class="sub">姿态估计 · 人像分割 · 服装形变贴合 · 多模型流水线</p>
+    </div>
+  </div>
+  <div class="status" id="engineStatus">初始化中</div>
+</header>
+
+<main class="layout">
+  <!-- 左侧控制 -->
+  <aside class="panel">
+    <section class="block">
+      <div class="block-title">
+        <span>输入方式</span>
+      </div>
+      <div class="tabs" id="tabs">
+        <button class="tab active" data-mode="image">图片</button>
+        <button class="tab" data-mode="video">视频</button>
+        <button class="tab" data-mode="camera">摄像头</button>
+      </div>
+    </section>
+
+    <section class="block">
+      <div class="block-title">
+        <span>职业制服</span>
+        <em>通用虚构款式</em>
+      </div>
+      <div class="garment-grid" id="garmentGrid"></div>
+    </section>
+
+    <section class="block">
+      <div class="block-title"><span>处理选项</span></div>
+      <div class="switches">
+        <label class="sw"><input type="checkbox" id="optGain" checked><span>自动增益（暗光 / 过曝）</span></label>
+        <label class="sw"><input type="checkbox" id="optMulti"><span>多人模式（HOG 候选）</span></label>
+        <label class="sw"><input type="checkbox" id="optSkeleton"><span>显示关键点骨架</span></label>
+        <label class="sw"><input type="checkbox" id="optMask"><span>显示人像分割掩码</span></label>
+      </div>
+    </section>
+
+    <section class="block" id="modeBlock"></section>
+  </aside>
+
+  <!-- 右侧结果 -->
+  <section class="stage">
+    <div class="stage-head">
+      <div class="stage-title" id="stageTitle">图片试衣</div>
+      <div class="stage-actions" id="stageActions"></div>
+    </div>
+
+    <div class="stage-body" id="stageBody">
+      <div class="empty" id="empty">
+        <div class="empty-ring"></div>
+        <p>在左侧选择制服并上传一张人像照片</p>
+        <span>支持 JPG / PNG，建议全身或上半身正面照</span>
+      </div>
+    </div>
+
+    <div class="metrics" id="metrics"></div>
+  </section>
+</main>
+
+<footer class="foot">
+  <span>MediaPipe BlazePose · Selfie Segmentation · OpenCV HOG-SVM · Thin Plate Spline</span>
+  <span id="footNote">纯 CPU 推理 · 无需 GPU</span>
+</footer>
+
+<script src="/web/app.js"></script>
+</body>
+</html>
