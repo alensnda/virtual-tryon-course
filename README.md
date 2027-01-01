@@ -2,7 +2,7 @@
 
 《计算机视觉基础》课程项目。基于 **MediaPipe Pose + 官方人体解析 / 预训练上装分割 + 服装锚点仿射对齐 + 纹理迁移** 的 CPU 换装系统，带本地 Web 可视化界面，无需 GPU、无需联网、不调用任何生成式模型。
 
-> 本目录即课程项目目录 `D:\PycharmProjects\PythonProject5\virtual_tryon`，已合入重写改进版；原 TRAE 版本备份在 `D:\PycharmProjects\PythonProject5\virtual_tryon_backup_TRAE_20261228`。
+> 本仓库即课程项目源码，克隆后根目录就是运行目录，已合入重写改进版。
 
 ## 效果预览
 
@@ -58,7 +58,7 @@
 
 ### PyCharm 中运行
 
-项目已配置项目内虚拟环境 `.venv`（解释器为 `.venv\Scripts\python.exe`，Python 3.12）和 PyCharm 项目配置 `.idea/`。用 PyCharm 打开 `D:\PycharmProjects\PythonProject5\virtual_tryon` 后，右下角解释器应显示 `Python 3.12 (virtual_tryon)`；如未自动选中，可在 `Settings → Project: virtual_tryon → Python Interpreter` 选择 `Add Interpreter → Existing → .venv\Scripts\python.exe`。
+项目已配置项目内虚拟环境 `.venv`（解释器为 `.venv\Scripts\python.exe`，Python 3.12）和 PyCharm 项目配置 `.idea/`。用 PyCharm 打开**项目根目录**后，右下角解释器应显示 `Python 3.12 (virtual_tryon)`；如未自动选中，可在 `Settings → Project: virtual_tryon → Python Interpreter` 选择 `Add Interpreter → Existing → .venv\Scripts\python.exe`。
 
 运行方式：
 
@@ -80,7 +80,7 @@
 关闭该命令行窗口或按 `Ctrl+C` 即停止服务。命令行等价用法：
 
 ```powershell
-cd 'D:\PycharmProjects\PythonProject5\virtual_tryon'
+cd virtual_tryon   # 进入克隆后的项目根目录
 & '.\.venv\Scripts\python.exe' deploy.py               # 本机部署并自动打开浏览器
 & '.\.venv\Scripts\python.exe' deploy.py --lan         # 局域网可访问
 & '.\.venv\Scripts\python.exe' deploy.py --port 8010   # 指定起始端口
@@ -91,7 +91,7 @@ cd 'D:\PycharmProjects\PythonProject5\virtual_tryon'
 > 注意：一键部署为本机 / 局域网部署。公网访问需要公网服务器或内网穿透服务，不在本脚本范围内。
 
 ```powershell
-cd 'D:\PycharmProjects\PythonProject5\virtual_tryon'
+cd virtual_tryon   # 进入克隆后的项目根目录
 & '.\.venv\Scripts\python.exe' app.py
 ```
 

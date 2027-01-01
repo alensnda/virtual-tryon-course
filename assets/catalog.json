@@ -3367,7 +3367,7 @@
       "name": "示例 1",
       "desc": "黑色长袖 · 白裤",
       "source": "00006_00",
-      "parse_upper": "C:\\Users\\liziq\\Desktop\\archive\\test\\image-parse-v3\\00006_00.png"
+      "parse_upper": "person_00_parse.png"
     },
     {
       "id": "person_01",
@@ -3376,7 +3376,7 @@
       "name": "示例 2",
       "desc": "红色运动长袖",
       "source": "00008_00",
-      "parse_upper": "C:\\Users\\liziq\\Desktop\\archive\\test\\image-parse-v3\\00008_00.png"
+      "parse_upper": "person_01_parse.png"
     },
     {
       "id": "person_02",
@@ -3385,7 +3385,7 @@
       "name": "示例 3",
       "desc": "粉色短袖 · 白裤",
       "source": "00013_00",
-      "parse_upper": "C:\\Users\\liziq\\Desktop\\archive\\test\\image-parse-v3\\00013_00.png"
+      "parse_upper": "person_02_parse.png"
     },
     {
       "id": "person_03",
@@ -3394,7 +3394,7 @@
       "name": "示例 4",
       "desc": "酒红宽松短袖",
       "source": "00017_00",
-      "parse_upper": "C:\\Users\\liziq\\Desktop\\archive\\test\\image-parse-v3\\00017_00.png"
+      "parse_upper": "person_03_parse.png"
     },
     {
       "id": "person_04",
@@ -3403,7 +3403,7 @@
       "name": "示例 5",
       "desc": "粉色无袖衬衫",
       "source": "00034_00",
-      "parse_upper": "C:\\Users\\liziq\\Desktop\\archive\\test\\image-parse-v3\\00034_00.png"
+      "parse_upper": "person_04_parse.png"
     },
     {
       "id": "person_05",
@@ -3412,7 +3412,7 @@
       "name": "示例 6",
       "desc": "藏青长袖印花",
       "source": "00035_00",
-      "parse_upper": "C:\\Users\\liziq\\Desktop\\archive\\test\\image-parse-v3\\00035_00.png"
+      "parse_upper": "person_05_parse.png"
     }
   ]
 }

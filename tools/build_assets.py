@@ -1,6 +1,6 @@
 """从 VITON-HD 原始数据重建新项目的干净素材（服装 + 示例模特）。
 
-用法：python tools/build_assets.py --archive C:\\Users\\liziq\\Desktop\\archive
+用法：python tools/build_assets.py --archive <VITON-HD archive 目录>
 """
 from __future__ import annotations
 
