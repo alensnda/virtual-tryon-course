@@ -1,83 +1,164 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="zh-CN">
 <head>
-<meta charset="UTF-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>虚拟试衣 · 职业换装</title>
-<link rel="icon" href="data:,">
-<link rel="stylesheet" href="/web/style.css" />
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>衣镜 · 虚拟试衣</title>
+  <link rel="stylesheet" href="/static/styles.css?v=20261217-3" />
 </head>
 <body>
-<header class="topbar">
-  <div class="brand">
-    <span class="mark"></span>
-    <div>
-      <h1>虚拟试衣 · 职业换装</h1>
-      <p class="sub">姿态估计 · 人像分割 · 服装形变贴合 · 多模型流水线</p>
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo" aria-hidden="true">
+        <svg viewBox="0 0 32 32" width="22" height="22"><path d="M11 3c0 4 10 4 10 0M8 7l8 5 8-5 5 9-6 3v10H9V19l-6-3 5-9z" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/></svg>
+      </div>
+      <div>
+        <h1>衣镜 <span class="brand-sub">虚拟试衣</span></h1>
+        <p class="tagline">姿态驱动 · 纹理迁移 · 纯 CPU 离线推理</p>
+      </div>
+    </div>
+    <div class="top-status">
+      <span class="pill" id="statusPill"><i class="dot"></i><span id="statusText">正在连接服务</span></span>
+      <span class="pill">服装 <b id="garmentCount">–</b> 套</span>
+      <span class="pill">设备 CPU</span>
+    </div>
+  </header>
+
+  <main class="layout">
+    <!-- 左侧控制区 -->
+    <aside class="panel controls">
+      <section class="block">
+        <div class="block-title"><span class="step">1</span> 选择服装 <span class="block-hint" id="garmentHint">短袖 · 长袖 · 无袖</span></div>
+        <div class="garment-toolbar">
+          <div class="garment-filters" id="garmentFilters" role="tablist" aria-label="按袖型筛选服装">
+            <button type="button" class="filter-chip active" data-filter="all" role="tab" aria-selected="true">全部</button>
+            <button type="button" class="filter-chip" data-filter="short" role="tab" aria-selected="false">短袖</button>
+            <button type="button" class="filter-chip" data-filter="long" role="tab" aria-selected="false">长袖</button>
+            <button type="button" class="filter-chip" data-filter="sleeveless" role="tab" aria-selected="false">无袖</button>
+          </div>
+          <div class="search-field">
+            <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><circle cx="11" cy="11" r="6.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="M16 16l4.5 4.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+            <input type="search" id="garmentSearch" class="garment-search" placeholder="搜索名称、颜色或版型" aria-label="搜索服装" autocomplete="off" />
+          </div>
+          <div class="garment-pager" id="garmentPager" aria-label="服装分页"></div>
+        </div>
+        <div class="garment-grid" id="garmentGrid"></div>
+      </section>
+
+      <section class="block">
+        <div class="block-title"><span class="step">2</span> 选择模特 <span class="block-hint">示例或上传</span></div>
+        <div class="person-row" id="personRow"></div>
+
+        <div class="upload-area" id="dropZone">
+          <input type="file" id="fileInput" accept="image/png,image/jpeg,image/webp" hidden />
+          <div class="upload-icon">⇪</div>
+          <div class="upload-text"><b>点击选择或拖入人像照片</b><span>JPG / PNG / WebP · 建议正面半身</span></div>
+          <div class="upload-actions">
+            <button class="btn ghost" type="button" id="chooseFile">选择照片</button>
+            <button class="btn ghost" type="button" id="openCamera">打开摄像头</button>
+          </div>
+        </div>
+        <div class="upload-file" id="uploadFile" hidden>
+          <img id="uploadThumb" alt="" />
+          <div class="upload-meta">
+            <b id="uploadName">person.jpg</b>
+            <span id="uploadInfo">已载入本地照片</span>
+          </div>
+          <button class="icon-btn" type="button" id="clearUpload" title="移除">✕</button>
+        </div>
+        <details class="advanced">
+          <summary>高级：上传人体解析图（可选）</summary>
+          <p>archive 数据集 <code>test/image-parse-v3</code> 中的同名解析图可提高旧衣边缘与保护率。不上传时自动使用 ONNX 上装分割（U-2-Net）+ 引导滤波提取旧上衣，适配自拍与摄像头照片。</p>
+          <label class="file-line"><input type="file" id="parseInput" accept="image/png,image/jpeg" /> <span id="parseName">未选择</span></label>
+        </details>
+      </section>
+
+      <section class="block">
+        <div class="block-title"><span class="step">3</span> 图案比例 <span class="block-hint" id="fitLabel">标准</span></div>
+        <input type="range" id="fitRange" min="94" max="106" value="100" step="1" />
+        <div class="range-marks"><span>收紧 94%</span><span>标准 100%</span><span>放大 106%</span></div>
+        <button class="btn primary" type="button" id="generateBtn">
+          <span class="btn-spinner" id="spinner"></span>
+          <span id="generateText">生成换装结果</span>
+        </button>
+        <p class="local-note">图片只在本机处理，不会上传到云端。</p>
+      </section>
+    </aside>
+
+    <!-- 右侧结果区 -->
+    <section class="panel workspace">
+      <div class="workspace-head">
+        <div class="block-title no-margin"><span class="step">4</span> 试衣效果</div>
+        <div class="result-meta" id="resultMeta">
+          <span class="chip" id="chipSize">未生成</span>
+          <span class="chip" id="chipTime">耗时 –</span>
+          <span class="chip" id="chipSource">解析 –</span>
+        </div>
+      </div>
+
+      <div class="stage-wrap">
+        <div class="stage" id="stage">
+          <img id="beforeImg" alt="原始照片" draggable="false" />
+          <div class="after-layer" id="afterLayer">
+            <img id="afterImg" alt="试衣结果" draggable="false" />
+          </div>
+          <div class="stage-empty" id="stageEmpty">
+            <div class="empty-orb"></div>
+            <b>选择服装后点击「生成换装结果」</b>
+            <span>首次推理会加载模型，约 1–3 秒</span>
+          </div>
+          <div class="compare-handle" id="compareHandle" hidden>
+            <span class="handle-line"></span>
+            <span class="handle-knob">↔</span>
+          </div>
+          <div class="stage-badge left" id="badgeBefore">原图</div>
+          <div class="stage-badge right" id="badgeAfter" hidden>换装后</div>
+        </div>
+        <input type="range" id="compareRange" class="compare-range" min="0" max="100" value="50" hidden />
+      </div>
+
+      <div class="metric-grid" id="metricGrid">
+        <div class="metric"><span>综合评分</span><b id="mComposite">–</b><i class="bar"><em id="bComposite"></em></i></div>
+        <div class="metric"><span>姿态关键点</span><b id="mKeypoint">–</b><i class="bar"><em id="bKeypoint"></em></i></div>
+        <div class="metric"><span>纹理覆盖</span><b id="mFit">–</b><i class="bar"><em id="bFit"></em></i></div>
+        <div class="metric"><span>旧衣清除</span><b id="mRemoved">–</b><i class="bar"><em id="bRemoved"></em></i></div>
+        <div class="metric"><span>人物保护</span><b id="mProtect">–</b><i class="bar"><em id="bProtect"></em></i></div>
+      </div>
+
+      <div class="notes" id="notesBox">
+        <b>提示</b>
+        <ul id="notesList">
+          <li>采用纹理迁移：保留原衣轮廓，替换颜色、印花与质感，效果比强行改衣型更自然。</li>
+          <li>上传照片时附带官方人体解析图，旧衣边缘会更干净；自拍/摄像头照片不附带解析图时，会自动使用预训练上装分割模型处理。</li>
+        </ul>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span>算法链路：MediaPipe Pose + 官方解析 / ONNX 上装分割 + 引导滤波 + 服装锚点仿射对齐 + 纹理迁移</span>
+    <span>图像素材来自 VITON-HD 公开数据集，仅用于课程实验</span>
+  </footer>
+
+  <!-- 摄像头弹窗 -->
+  <div class="modal" id="cameraModal" hidden>
+    <div class="modal-card">
+      <div class="modal-head">
+        <b>摄像头拍照</b>
+        <button class="icon-btn" type="button" id="closeCamera">✕</button>
+      </div>
+      <div class="camera-view">
+        <video id="cameraVideo" autoplay playsinline muted></video>
+        <div class="camera-guide"></div>
+      </div>
+      <p class="camera-tip">请保持正面上半身入镜，光线均匀；拍照后会自动载入为当前模特。</p>
+      <div class="modal-actions">
+        <button class="btn ghost" type="button" id="switchCamera">切换摄像头</button>
+        <button class="btn primary" type="button" id="snapBtn">拍照并使用</button>
+      </div>
     </div>
   </div>
-  <div class="status" id="engineStatus">初始化中</div>
-</header>
 
-<main class="layout">
-  <!-- 左侧控制 -->
-  <aside class="panel">
-    <section class="block">
-      <div class="block-title">
-        <span>输入方式</span>
-      </div>
-      <div class="tabs" id="tabs">
-        <button class="tab active" data-mode="image">图片</button>
-        <button class="tab" data-mode="video">视频</button>
-        <button class="tab" data-mode="camera">摄像头</button>
-      </div>
-    </section>
-
-    <section class="block">
-      <div class="block-title">
-        <span>职业制服</span>
-        <em>通用虚构款式</em>
-      </div>
-      <div class="garment-grid" id="garmentGrid"></div>
-    </section>
-
-    <section class="block">
-      <div class="block-title"><span>处理选项</span></div>
-      <div class="switches">
-        <label class="sw"><input type="checkbox" id="optGain" checked><span>自动增益（暗光 / 过曝）</span></label>
-        <label class="sw"><input type="checkbox" id="optMulti"><span>多人模式（HOG 候选）</span></label>
-        <label class="sw"><input type="checkbox" id="optSkeleton"><span>显示关键点骨架</span></label>
-        <label class="sw"><input type="checkbox" id="optMask"><span>显示人像分割掩码</span></label>
-      </div>
-    </section>
-
-    <section class="block" id="modeBlock"></section>
-  </aside>
-
-  <!-- 右侧结果 -->
-  <section class="stage">
-    <div class="stage-head">
-      <div class="stage-title" id="stageTitle">图片试衣</div>
-      <div class="stage-actions" id="stageActions"></div>
-    </div>
-
-    <div class="stage-body" id="stageBody">
-      <div class="empty" id="empty">
-        <div class="empty-ring"></div>
-        <p>在左侧选择制服并上传一张人像照片</p>
-        <span>支持 JPG / PNG，建议全身或上半身正面照</span>
-      </div>
-    </div>
-
-    <div class="metrics" id="metrics"></div>
-  </section>
-</main>
-
-<footer class="foot">
-  <span>MediaPipe BlazePose · Selfie Segmentation · OpenCV HOG-SVM · Thin Plate Spline</span>
-  <span id="footNote">纯 CPU 推理 · 无需 GPU</span>
-</footer>
-
-<script src="/web/app.js"></script>
+  <script src="/static/app.js?v=20261217-3"></script>
 </body>
 </html>

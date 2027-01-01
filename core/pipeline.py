@@ -1,542 +1,454 @@
-"""核心流水线：人体检测 / 关键点 / 人像分割 / 服装贴图 / 置信度评估。
+"""换装主流程：姿态 + 解析 + 目标几何 + TPS 变形 + 旧衣移除/肤色补全 + 融合。
 
-用到的模型（均为公开开源项目，CPU 即可推理）：
-  - OpenCV HOG + SVM          多人候选框（本课程第 10 章目标检测同源方法）
-  - MediaPipe BlazePose       33 点人体关键点（含可见度 visibility）
-  - MediaPipe SelfieSegment   人像前后景分割
-  - 自研 TPS 形变 + 色调匹配   把二维服装模板贴合到人体
+设计原则：
+- 不生成、不重绘大面积人脸/头发；只替换上装区域；
+- 旧上衣区域先清除，再由新衣覆盖；新衣露出的胸口/手臂用局部肤色场 + 旧衣明暗补全；
+- 所有几何来自人体关键点与服装模板真实轮廓，不使用固定比例硬套。
 """
 from __future__ import annotations
 
+import json
 import time
+from pathlib import Path
 
 import cv2
-import mediapipe as mp
 import numpy as np
 
-from .tps import warp_rgba
-
-mp_pose = mp.solutions.pose
-mp_seg = mp.solutions.selfie_segmentation
-
-# MediaPipe 关键点编号
-NOSE, L_EYE, R_EYE, L_EAR, R_EAR = 0, 2, 5, 7, 8
-L_SH, R_SH, L_EL, R_EL, L_WR, R_WR = 11, 12, 13, 14, 15, 16
-L_HIP, R_HIP = 23, 24
-
-# 服装模板锚点顺序（与 garments.json 保持一致）
-ANCHOR_KEYS = [
-    "L_SH", "R_SH", "NECK", "CHEST",
-    "L_SLEEVE", "R_SLEEVE", "L_MID", "R_MID",
-    "L_HEM", "R_HEM", "HEM_MID",
-]
+from .garment import anchor_pairs, analyze_garment, extract_alpha
+from .geometry import refine_targets_from_mask, target_geometry
+from .io import read_rgb, read_rgba
+from .texture import transfer as texture_transfer
+from .pose import PoseEstimator, PoseError
+from .seg import Segmenter, hem_from_upper, upper_from_parse
+from .clothseg import ClothSegmenter, mask_from_cloth_prob
 
 
-def _unit(v):
-    n = np.linalg.norm(v) + 1e-9
-    return v / n
+class TryOnError(RuntimeError):
+    pass
+
+
+def _protect_mask(seg, pose, shape):
+    """只保留头部（脸 + 头发）保护掩码，去掉分割边界在身体上漏出的细线。"""
+    raw = np.clip(seg["hair"] * 1.30 + seg["face_skin"] * 1.30, 0, 1).astype(np.float32)
+    m = (raw > 0.55).astype(np.uint8)
+    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(m, 8)
+    if n <= 1:
+        return np.zeros(shape[:2], np.float32)
+    nose = pose.get("points", {}).get("nose")
+    if nose is None:
+        keep = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    else:
+        x = int(np.clip(nose[0], 0, shape[1] - 1)); y = int(np.clip(nose[1], 0, shape[0] - 1))
+        keep = int(lab[y, x])
+        if keep == 0:
+            keep = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    sel = (lab == keep).astype(np.uint8)
+    # 头部区域外扩一点，保护发丝/耳饰
+    sel = cv2.dilate(sel, np.ones((9, 9), np.uint8))
+    out = cv2.GaussianBlur(sel.astype(np.float32), (0, 0), 2.0)
+    return np.clip(out * np.clip(raw * 1.2, 0, 1) * 1.4, 0, 1).astype(np.float32)
+
+
+def _fill_color_from_solid(rgb, solid):
+    """用最近的有效布料像素颜色填补透明区域（在目标画布上做，颜色更连贯）。"""
+    rgb = rgb.astype(np.float32)
+    solid = solid.astype(bool)
+    if not solid.any():
+        return rgb
+    if solid.all():
+        return rgb
+    inv = (~solid).astype(np.uint8)
+    _, labels = cv2.distanceTransformWithLabels(inv, cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL)
+    ys, xs = np.nonzero(solid)
+    lab_at = labels[ys, xs]
+    col = rgb[ys, xs]
+    nlab = int(labels.max()) + 1
+    sums = np.zeros((nlab, 3), np.float64)
+    cnt = np.zeros(nlab, np.float64)
+    np.add.at(sums, lab_at, col)
+    np.add.at(cnt, lab_at, 1.0)
+    used = cnt > 0
+    mean = np.zeros((nlab, 3), np.float32)
+    mean[used] = (sums[used] / cnt[used, None]).astype(np.float32)
+    mean[~used] = np.median(col, axis=0)
+    return np.clip(mean[labels], 0, 255).astype(np.float32)
+
+
+def _extend_source_rgba(rgba, anchors):
+    """Seal arm/torso gaps inside a flat-lay garment (source space).
+
+    The sealed fabric is only used (after warping) to cover pixels of the old
+    garment that the fitted new garment otherwise cannot reach; the neckline
+    above the armpit stays untouched.
+    """
+    h, w = rgba.shape[:2]
+    rgb = rgba[:, :, :3].astype(np.float32)
+    a = rgba[:, :, 3].astype(np.float32) / 255.0
+    hull = (a > 0.35).astype(np.uint8)
+    y_arm = anchors.get("ap_l", anchors.get("y_armpit"))
+    y0 = int(max(0, np.floor(float(y_arm[1]) if y_arm is not None else 0.4 * h)))
+    for y in range(y0, h):
+        xs = np.where(hull[y] > 0)[0]
+        if len(xs) >= 2:
+            hull[y, xs[0]:xs[-1] + 1] = 1
+    solid = (a > 0.60).astype(np.uint8)
+    solid = cv2.erode(solid, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))).astype(bool)
+    if int(solid.sum()) < 100:
+        solid = a > 0.60
+    fill = _fill_color_from_solid(rgb, solid)
+    fill = cv2.GaussianBlur(fill, (0, 0), 1.0)
+    # 边缘/透明区的 RGB 往往是白底或旧抠图残色，必须在源空间全部替换为布料色，
+    # 否则双线性采样会在新旧 alpha 交界处拉出浅色“缝线”
+    wgt = np.clip((a - 0.90) / 0.10, 0, 1)[..., None]
+    color = rgb * wgt + fill * (1.0 - wgt)
+    out = rgba.copy()
+    out[:, :, :3] = np.clip(color, 0, 255).astype(np.uint8)
+    out[:, :, 3] = (hull * 255).astype(np.uint8)
+    return out
+
+
+def _poly_mask(shape, pts):
+    m = np.zeros(shape[:2], np.uint8)
+    cv2.fillPoly(m, [np.asarray(pts, np.int32)], 1)
+    return m.astype(np.float32)
 
 
 class TryOnEngine:
-    def __init__(self, max_people: int = 3):
-        self.pose = mp_pose.Pose(
-            static_image_mode=True,
-            model_complexity=1,
-            smooth_landmarks=True,
-            min_detection_confidence=0.4,
-            min_tracking_confidence=0.4,
-        )
-        # 摄像头实时模式用的轻量姿态模型
-        self.pose_fast = mp_pose.Pose(
-            static_image_mode=True,
-            model_complexity=0,
-            smooth_landmarks=True,
-            min_detection_confidence=0.35,
-        )
-        self.seg = mp_seg.SelfieSegmentation(model_selection=1)
-        self.max_people = max_people
-        self._hog = cv2.HOGDescriptor()
-        self._hog.setSVMDetector(cv2.HOGDescriptor_getDefaultPeopleDetector())
-        self._last_people = 0
+    def __init__(self, base_dir=None):
+        self.base = Path(base_dir or Path(__file__).resolve().parents[1])
+        self.catalog = json.loads((self.base / "assets" / "catalog.json").read_text(encoding="utf-8"))
+        self.garments = {g["id"]: g for g in self.catalog["garments"]}
+        self.persons = {p["id"]: p for p in self.catalog["persons"]}
+        self._garment_cache = {}
+        self._person_cache = {}
+        self.pose = PoseEstimator()
+        self.seg = Segmenter()
+        # 预训练上衣分割：只用于没有官方 parse 的自拍/摄像头照片；
+        # 模型缺失时自动退回 MediaPipe 启发式，不阻塞示例图与上传。
+        try:
+            self.clothseg = ClothSegmenter()
+        except Exception:  # noqa: BLE001
+            self.clothseg = None
 
-    # ------------------------------------------------------------------ 预处理
-    @staticmethod
-    def auto_gain(bgr: np.ndarray):
-        """过暗 / 过亮 / 低对比度图像自动增益（CLAHE + 伽马）。"""
-        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-        mean, std = float(gray.mean()), float(gray.std())
-        need = std < 45.0 or mean > 195.0 or mean < 45.0
-        if not need:
-            return bgr, False, {"mean": round(mean, 1), "std": round(std, 1), "gain": False}
+    # ------------------------------------------------------------ 资源加载
+    def garment(self, garment_id):
+        if garment_id not in self.garments:
+            raise TryOnError(f"未找到服装：{garment_id}")
+        if garment_id not in self._garment_cache:
+            meta = self.garments[garment_id]
+            self._garment_cache[garment_id] = read_rgba(self.base / "assets" / "garments" / meta["file"])
+        return self._garment_cache[garment_id]
 
-        lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
-        l, a, b = cv2.split(lab)
-        l = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8)).apply(l)
-        if mean < 60:
-            gamma = 0.75
-        elif mean > 195:
-            gamma = 1.35
+    def _prepare_person_from_file(self, path, parse_path=None, use_parse=True):
+        rgb = read_rgb(path)
+        pose = self.pose.estimate(rgb)
+        seg = self.seg.segments(rgb)
+        if seg is None:
+            raise TryOnError(f"人体解析不可用：{self.seg.reason}")
+        parse_rgb = None
+        if use_parse and parse_path and Path(parse_path).exists():
+            parse_rgb = read_rgb(parse_path)
+            if parse_rgb.shape[:2] != rgb.shape[:2]:
+                parse_rgb = cv2.resize(parse_rgb, (rgb.shape[1], rgb.shape[0]), interpolation=cv2.INTER_NEAREST)
+        return rgb, pose, seg, parse_rgb
+
+    def person(self, person_id):
+        if person_id not in self.persons:
+            raise TryOnError(f"未找到示例模特：{person_id}")
+        if person_id not in self._person_cache:
+            meta = self.persons[person_id]
+            parse_path = meta.get("parse_upper")
+            if parse_path and not Path(parse_path).is_absolute():
+                parse_path = self.base / "assets" / "persons" / parse_path
+            rgb, pose, seg, parse_rgb = self._prepare_person_from_file(
+                self.base / "assets" / "persons" / meta["file"], parse_path)
+            self._person_cache[person_id] = (rgb, pose, seg, parse_rgb)
+        return self._person_cache[person_id]
+
+    # ------------------------------------------------------------ 旧衣掩码
+    def _old_mask(self, rgb, pose, seg, parse_rgb):
+        if parse_rgb is not None:
+            up = upper_from_parse(parse_rgb)
+            # 去掉特别细碎的杂点，保留 1px 级边缘
+            up = cv2.morphologyEx(up, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+            # 官方解析偶尔会把袖口/衣角漏成背景或邻近类别；用 MediaPipe 的
+            # clothes 概率在紧邻旧衣的区域内补洞，但不越过旧衣下摆、不吞皮肤与头发。
+            h, w = up.shape
+            ys, xs = np.nonzero(up > 0)
+            if ys.size and seg is not None:
+                near = cv2.dilate(up, np.ones((17, 17), np.uint8), iterations=1)
+                band = np.zeros((h, w), bool)
+                band[max(0, int(ys.min()) - 4):min(h, int(ys.max()) + 1),
+                     max(0, int(xs.min()) - 8):min(w, int(xs.max()) + 8)] = True
+                not_skin = ((seg["body_skin"] < 0.40) & (seg["face_skin"] < 0.40)
+                            & (seg["hair"] < 0.50))
+                aux = near.astype(bool) & band & (seg["clothes"] > 0.55) & not_skin
+                up = np.maximum(up, aux.astype(np.uint8))
+                up = cv2.morphologyEx(up, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+            return up.astype(np.float32), "official-parse"
+        if self.clothseg is not None and self.clothseg.ready:
+            prob = self.clothseg.segment(rgb)
+            if prob is not None:
+                mask, info = mask_from_cloth_prob(rgb, prob, pose, seg)
+                if float(mask.mean()) > 0.005:
+                    return mask, info["mask_source"]
+        return self._heuristic_old_mask(rgb, pose, seg), "multiclass-fallback"
+
+    def _heuristic_old_mask(self, rgb, pose, seg):
+        pts = pose["points"]
+        SL = np.array(pts["r_shoulder"]); SR = np.array(pts["l_shoulder"])
+        HL = np.array(pts["r_hip"]); HR = np.array(pts["l_hip"])
+        SM = (SL + SR) * 0.5; HM = (HL + HR) * 0.5
+        sw = max(20.0, float(np.linalg.norm(SR - SL)))
+        down = HM - SM
+        n = max(1.0, float(np.linalg.norm(down)))
+        down = down / n
+        torso_len = max(n, 1.55 * sw)
+        ldir = np.array([down[1], -down[0]])
+        if np.dot(SL - SR, ldir) < 0:
+            ldir = -ldir
+        h, w = rgb.shape[:2]
+        # 在躯干中心条带上找水平分界（下摆）——Lab 行均值差分
+        lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+        ts = np.linspace(0.42, 1.04, 70)
+        means = []
+        for t in ts:
+            # 沿躯干轴取点；再取横向 ±0.28sw 的矩形均值
+            c = SM + down * (t * torso_len)
+            x0 = int(max(0, c[0] - 0.28 * sw)); x1 = int(min(w, c[0] + 0.28 * sw))
+            y0 = int(max(0, c[1] - 3)); y1 = int(min(h, c[1] + 4))
+            if x1 <= x0 or y1 <= y0:
+                means.append(np.zeros(3, np.float32))
+            else:
+                means.append(lab[y0:y1, x0:x1].reshape(-1, 3).mean(axis=0))
+        M = np.stack(means)
+        k = 7
+        ker = np.exp(-0.5 * (np.arange(-3, 4) / 1.6) ** 2); ker /= ker.sum()
+        Ms = np.stack([np.convolve(np.pad(M[:, i], (3, 3), mode="edge"), ker, mode="valid") for i in range(3)], axis=1)
+        grad = np.zeros(len(ts))
+        for i in range(4, len(ts) - 4):
+            grad[i] = np.linalg.norm(Ms[i + 3] - Ms[i - 3])
+        mask_range = (ts >= 0.58) & (ts <= 1.02)
+        idx = int(np.argmax(np.where(mask_range, grad, -1)))
+        if grad[idx] > 2.4:
+            t_hem = float(ts[idx])
         else:
-            gamma = 1.0
-        if gamma != 1.0:
-            lut = np.array([((i / 255.0) ** gamma) * 255 for i in range(256)]).astype(np.uint8)
-            l = cv2.LUT(l, lut)
-        out = cv2.cvtColor(cv2.merge([l, a, b]), cv2.COLOR_LAB2BGR)
-        return out, True, {"mean": round(mean, 1), "std": round(std, 1), "gain": True}
-
-    # ------------------------------------------------------------------ 分割
-    def person_mask(self, bgr: np.ndarray) -> np.ndarray:
-        res = self.seg.process(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
-        m = res.segmentation_mask
-        if m is None:
-            return np.zeros(bgr.shape[:2], np.float32)
-        m = m.astype(np.float32)
-        m = cv2.bilateralFilter(m, 5, 40, 40)          # 保边平滑，保护浅色衣物边缘
-        m = np.clip((m - 0.32) / 0.40, 0.0, 1.0)        # 拉陡过渡带
-        k = np.ones((3, 3), np.uint8)
-        m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, k)
+            t_hem = 0.84
+        hem_y = float(SM[1] + down[1] * t_hem * torso_len)
+        y_top = int(max(0, SM[1] - 0.22 * torso_len))
+        y_bot = int(min(h - 1, hem_y + 0.01 * h))
+        clothes = (seg["clothes"] > 0.35).astype(np.float32)
+        m = np.zeros((h, w), np.float32)
+        m[y_top:y_bot + 1] = clothes[y_top:y_bot + 1]
+        # 限制在躯干横向范围内，避免误删旁边的同色物体
+        xy = np.arange(w)[None, :]
+        xcenter = SM[0] + (HM[0] - SM[0]) * ((np.arange(h)[:, None] - SM[1]) / max(1.0, down[1] * torso_len + 1e-6))
+        xcenter = np.clip(xcenter, 0, w - 1)
+        reach = 0.70 * sw
+        m = m * ((np.abs(xy - xcenter) <= reach).astype(np.float32))
+        m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+        m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
         return m
 
-    def person_mask_in_box(self, bgr: np.ndarray, box, pad_ratio: float = 0.06) -> np.ndarray:
-        """只在个体框内做分割，框外强制为 0。
+    # ------------------------------------------------------------ 肤色场
+    @staticmethod
+    def _skin_fill(rgb, old_mask, seg, person_mask, parse_skin=None):
+        """为旧衣区域生成肤色底：最近可见皮肤色 + 旧衣低频明暗。"""
+        h, w = rgb.shape[:2]
+        if parse_skin is not None:
+            skin_vis = (parse_skin > 0.5).astype(np.uint8)
+        else:
+            skin_vis = np.clip(seg["body_skin"] + seg["face_skin"], 0, 1)
+            skin_vis = (skin_vis > 0.5).astype(np.uint8)
+        # 避免用被旧衣遮挡的区域当采样
+        skin_vis[(old_mask > 0.5) | (seg["clothes"] > 0.5)] = 0
+        if int(skin_vis.sum()) < 50:
+            # 兜底：用画面中人物区域的高明度暖色像素
+            hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+            cand = ((hsv[..., 1] > 25) & (hsv[..., 1] < 180) & (hsv[..., 0] > 3) & (hsv[..., 0] < 35)
+                    & (hsv[..., 2] > 60) & (person_mask > 0.5)).astype(np.uint8)
+            skin_vis = cand
+        if int(skin_vis.sum()) < 20:
+            fill = np.array([205, 165, 140], np.float32)
+            return np.broadcast_to(fill, rgb.shape).copy()
 
-        多人时用它可以避免服装按到旁边那个人身上（整图分割只区分人/背景，
-        不区分是谁）。
-        """
-        h, w = bgr.shape[:2]
-        x0, y0, x1, y1 = [int(v) for v in box]
-        pad = int(pad_ratio * max(x1 - x0, y1 - y0))
-        x0 = max(0, x0 - pad); y0 = max(0, y0 - pad)
-        x1 = min(w, x1 + pad); y1 = min(h, y1 + pad)
-        out = np.zeros((h, w), np.float32)
-        if x1 - x0 < 16 or y1 - y0 < 16:
-            return out
+        # 最近皮肤像素传播（distanceTransformWithLabels 的零像素标签映射）
+        inv = (1 - skin_vis).astype(np.uint8)
+        _, labels = cv2.distanceTransformWithLabels(inv, cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL)
+        srclab = labels[skin_vis > 0]
+        maxlab = int(labels.max()) + 1
+        # 每个标签对应一个可见皮肤像素的 Lab 颜色
+        lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+        lab_at = lab[skin_vis > 0]
+        # labels 在零像素上的值是唯一标签；直接用 (label -> avg color)
+        sums = np.zeros((maxlab, 3), np.float64)
+        cnt = np.zeros(maxlab, np.float64)
+        np.add.at(sums, srclab, lab_at)
+        np.add.at(cnt, srclab, 1.0)
+        cnt_safe = np.maximum(cnt, 1.0)
+        mean_lab = (sums / cnt_safe[:, None]).astype(np.float32)
+        # 未使用的标签回退到全局皮肤中位数
+        global_med = np.median(lab_at, axis=0)
+        used = cnt > 0
+        mean_lab[~used] = global_med
+        fill_lab = mean_lab[labels]
+        # 强平滑得到连续肤色场
+        sig = max(6.0, 0.035 * min(h, w))
+        fill_lab = cv2.GaussianBlur(fill_lab, (0, 0), sig)
+        # 只保留 a/b 的慢变与 L 的平滑；肤色 L 参考中位数
+        skin_l = float(np.median(lab_at[:, 0]))
+        fill_lab[..., 0] = skin_l * 0.7 + fill_lab[..., 0] * 0.3
+        fill_rgb = cv2.cvtColor(np.clip(fill_lab, 0, 255).astype(np.uint8), cv2.COLOR_LAB2RGB).astype(np.float32)
 
-        crop = bgr[y0:y1, x0:x1]
-        res = self.seg.process(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB))
-        m = res.segmentation_mask
-        if m is None:
-            return out
-        m = np.clip((m.astype(np.float32) - 0.32) / 0.40, 0.0, 1.0)
-        out[y0:y1, x0:x1] = cv2.GaussianBlur(m, (0, 0), 1.2)
-        return out
+        # 用旧衣的衣褶明暗给皮肤加体积感
+        old = rgb.astype(np.float32)
+        lum = 0.299 * old[..., 0] + 0.587 * old[..., 1] + 0.114 * old[..., 2]
+        m = old_mask > 0.4
+        if int(m.sum()) > 500:
+            med = float(np.median(lum[m]))
+            sig2 = max(5.0, 0.024 * min(h, w))
+            lum_blur = cv2.GaussianBlur(lum, (0, 0), sig2)
+            shade = np.clip(lum_blur / max(1.0, med), 0.55, 1.35)
+            # 黑色衣物的明暗起伏较弱，放大一点点；白色衣物不放大
+            shade = 1.0 + 0.60 * (shade - 1.0)
+            shade = np.clip(shade, 0.72, 1.18)
+            fill_rgb *= shade[..., None]
+        return np.clip(fill_rgb, 0, 255).astype(np.float32)
 
-    # ------------------------------------------------------------------ 人体
-    def _pose_on(self, img_bgr, fast: bool = False):
-        net = self.pose_fast if fast else self.pose
-        res = net.process(cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB))
-        if not res.pose_landmarks:
-            return None
-        return res.pose_landmarks.landmark
+    # ------------------------------------------------------------ 主渲染
+    def _render(self, rgb, pose, seg, parse_rgb, garment_rgba, anchors, fit=1.0,
+                old_mask=None, step=1):
+        """纹理迁移式换装：保留原衣轮廓，迁移新衣颜色/印花/质感。"""
+        h, w = rgb.shape[:2]
+        if old_mask is None:
+            old_mask, mask_src = self._old_mask(rgb, pose, seg, parse_rgb)
+        else:
+            mask_src = "provided"
+        old_mask = np.clip(old_mask, 0, 1).astype(np.float32)
 
-    def detect_people(self, img: np.ndarray, multi: bool = False, fast: bool = False,
-                      mask: np.ndarray | None = None):
-        """返回 [{landmarks: [(x,y,vis)...], box: (x0,y0,x1,y1)}]"""
-        h, w = img.shape[:2]
-        people = []
+        protect = _protect_mask(seg, pose, rgb.shape)
+        old_hem = hem_from_upper(old_mask, pose)
+        tg = target_geometry(pose, anchors, fit, old_hem)
+        # 用旧衣真实轮廓校正肩缝、领口、腰围、下摆，使图案落在正确的人体位置。
+        if old_mask.sum() > 500:
+            tg = refine_targets_from_mask(pose, anchors, tg, old_mask, old_hem, fit)
 
-        if multi:
-            scale = 640.0 / max(w, 1)
-            small = cv2.resize(img, (int(w * scale), int(h * scale))) if scale < 1 else img
-            boxes, weights = self._hog.detectMultiScale(
-                cv2.cvtColor(small, cv2.COLOR_BGR2GRAY),
-                winStride=(8, 8), padding=(8, 8), scale=1.06,
+        src_pairs = anchor_pairs(anchors)
+        dst_pairs = []
+        names = []
+        for name, sp in src_pairs:
+            if name in tg["anchors"]:
+                names.append(name)
+                dst_pairs.append(tg["anchors"][name])
+        if len(names) < 4:
+            raise TryOnError("服装模板锚点不足，无法建立变形关系")
+        src_pts = np.array([dict(src_pairs)[n] for n in names], np.float64)
+        dst_pts = np.array(dst_pairs, np.float64)
+
+        try:
+            comp, a, color, _M = texture_transfer(
+                rgb, old_mask, garment_rgba, anchors, tg, fit=fit,
+                protect=protect, fallback_mask=(mask_src != "official-parse"),
             )
-            boxes = list(boxes)
-            # OpenCV 在无检测结果时返回空 tuple，这里统一成与 boxes 等长的得分数组
-            scores = np.asarray(weights, np.float64).ravel() if len(weights) else np.zeros(0)
-            if len(scores) != len(boxes):
-                scores = np.ones(len(boxes), np.float64)
-            cands = [(tuple(int(v / scale) for v in b), float(s))
-                     for b, s in zip(boxes, scores) if s > 0.25]
-            cands = self._nms(cands, 0.45)[: self.max_people]
-            for (x, y, bw, bh), _ in cands:
-                pad = int(0.08 * bh)
-                x0 = max(0, x - pad); y0 = max(0, y - pad)
-                x1 = min(w, x + bw + pad); y1 = min(h, y + bh + pad)
-                crop = img[y0:y1, x0:x1]
-                if crop.size == 0:
-                    continue
-                lms = self._pose_on(crop, fast)
-                if not lms:
-                    continue
-                pts = [(lm.x * (x1 - x0) + x0, lm.y * (y1 - y0) + y0, lm.visibility) for lm in lms]
-                people.append({"landmarks": pts, "box": (x0, y0, x1, y1)})
+        except ValueError as exc:
+            raise TryOnError(str(exc)) from exc
 
-            # HOG 只认全身直立行人，半身合影常常只得 0~1 人；
-            # 此时用前景掩码的列投影把画面切成若干竖条来补足候选。
-            if len(people) < 2 and mask is not None:
-                for bx in self._split_candidates(mask):
-                    if len(people) >= self.max_people:
-                        break
-                    if any(self._iou(bx, p["box"]) > 0.35 for p in people):
-                        continue
-                    x0, y0, x1, y1 = bx
-                    pad = int(0.05 * (y1 - y0))
-                    x0 = max(0, x0 - pad); y0 = max(0, y0 - pad)
-                    x1 = min(w, x1 + pad); y1 = min(h, y1 + pad)
-                    crop = img[y0:y1, x0:x1]
-                    if crop.size == 0 or y1 - y0 < 40:
-                        continue
-                    lms = self._pose_on(crop, fast)
-                    if not lms:
-                        continue
-                    pts = [(lm.x * (x1 - x0) + x0, lm.y * (y1 - y0) + y0, lm.visibility) for lm in lms]
-                    people.append({"landmarks": pts, "box": (x0, y0, x1, y1)})
-
-            if people:
-                self._last_people = len(people)
-                return people
-
-        lms = self._pose_on(img, fast)
-        if lms:
-            pts = [(lm.x * w, lm.y * h, lm.visibility) for lm in lms]
-            xs = [p[0] for p in pts]; ys = [p[1] for p in pts]
-            box = (max(0, int(min(xs))), max(0, int(min(ys))),
-                   min(w, int(max(xs))), min(h, int(max(ys))))
-            people.append({"landmarks": pts, "box": box})
-        self._last_people = len(people)
-        return people
-
-    @staticmethod
-    def _iou(a, b) -> float:
-        ax0, ay0, ax1, ay1 = a
-        bx0, by0, bx1, by1 = b
-        iw = max(0, min(ax1, bx1) - max(ax0, bx0))
-        ih = max(0, min(ay1, by1) - max(ay0, by0))
-        inter = iw * ih
-        union = (ax1 - ax0) * (ay1 - ay0) + (bx1 - bx0) * (by1 - by0) - inter + 1e-6
-        return inter / union
-
-    def _split_candidates(self, mask: np.ndarray, min_ratio: float = 0.10,
-                          gap_ratio: float = 0.02):
-        """按前景掩码的列投影切出若干个竖直条带，作为多人候选框。
-
-        HOG 对半身、坐姿、近景几乎不响应，这里用连通的前景列区间粗分人体，
-        对并肩站立的合影最有效。
-        """
-        h, w = mask.shape[:2]
-        col = (mask > 0.5).sum(axis=0).astype(np.float32)
-        if col.max() <= 0:
-            return []
-        col = cv2.GaussianBlur(col.reshape(1, -1), (0, 0), max(2, w // 120)).ravel()
-
-        active = col > col.max() * 0.18
-        segs: list[list[int]] = []
-        start = None
-        for x, flag in enumerate(active):
-            if flag and start is None:
-                start = x
-            elif not flag and start is not None:
-                segs.append([start, x]); start = None
-        if start is not None:
-            segs.append([start, w])
-
-        gap = max(2, int(gap_ratio * w))
-        merged: list[list[int]] = []
-        for seg in segs:
-            if merged and seg[0] - merged[-1][1] <= gap:
-                merged[-1][1] = seg[1]
-            else:
-                merged.append([seg[0], seg[1]])
-
-        out = []
-        for x0, x1 in merged:
-            if x1 - x0 < min_ratio * w:
-                continue
-            rows = np.where((mask[:, x0:x1] > 0.5).any(axis=1))[0]
-            if rows.size == 0:
-                continue
-            out.append((int(x0), int(rows.min()), int(x1), int(rows.max()) + 1))
-        return out
-
-    @staticmethod
-    def _nms(cands, thr):
-        cands = sorted(cands, key=lambda c: -c[1])
-        keep = []
-        while cands:
-            best = cands.pop(0)
-            keep.append(best)
-            bx, by, bw, bh = best[0]
-            rest = []
-            for c in cands:
-                x, y, w_, h_ = c[0]
-                ix = max(0, min(bx + bw, x + w_) - max(bx, x))
-                iy = max(0, min(by + bh, y + h_) - max(by, y))
-                inter = ix * iy
-                union = bw * bh + w_ * h_ - inter + 1e-6
-                if inter / union < thr:
-                    rest.append(c)
-            cands = rest
-        return keep
-
-    # ------------------------------------------------------------------ 锚点
-    def _anchors(self, pts, w, h):
-        """由关键点推算服装模板 11 个锚点在图中的位置。
-
-        对半身照（胯部不可见）与手臂遮挡/弯曲都有回退策略，
-        避免服装被拉成畸形形状。
-        """
-        P = np.array([[p[0], p[1]] for p in pts], np.float32)
-        V = np.array([p[2] for p in pts], np.float32)
-
-        lsh, rsh = P[L_SH], P[R_SH]
-        lhip, rhip = P[L_HIP], P[R_HIP]
-        lel, rel = P[L_EL], P[R_EL]
-
-        sw = float(np.linalg.norm(lsh - rsh)) + 1e-6
-        mid_sh = (lsh + rsh) / 2.0
-        lat = _unit(lsh - rsh)                    # 指向人体左侧
-
-        if V[L_HIP] > 0.35 and V[R_HIP] > 0.35:
-            mid_hip = (lhip + rhip) / 2.0
-            up = _unit(mid_sh - mid_hip)
+        # ---------------- 指标与提示 ----------------
+        vis = pose.get("visibility", {})
+        key_names = ["l_shoulder", "r_shoulder", "l_hip", "r_hip"]
+        key_conf = float(np.mean([vis.get(k, 0.8) for k in key_names]))
+        key_conf = float(np.clip(key_conf, 0, 1))
+        if float(a.sum()) > 1e-3:
+            fit_score = float(np.clip((a * old_mask).sum() / max(1e-3, old_mask.sum()), 0, 1))
+            leak = float((a * protect).sum() / max(1e-3, a.sum()))
+            protect_score = float(np.clip(1.0 - 2.5 * leak, 0, 1))
         else:
-            mid_hip = None
-            up = np.array([-lat[1], lat[0]], np.float32)
-            if up[1] > 0:
-                up = -up
+            fit_score = protect_score = 0.0
+        composite = float(np.clip(0.42 * key_conf + 0.40 * fit_score + 0.18 * protect_score, 0, 1))
+        removed = 1.0  # 旧衣区域整体被新纹理替换
 
-        neck = mid_sh + up * 0.20 * sw
-        if V[NOSE] > 0.3:
-            # 用鼻尖到肩线的距离约束领口位置，避免近景特写时领口跑到脸上
-            face_d = float(np.linalg.norm(mid_sh - P[NOSE]))
-            neck = mid_sh + up * min(0.40 * face_d, 0.22 * sw)
+        notes = ["纹理迁移模式：保留人物原有衣型轮廓，替换服装颜色、印花与质感。"]
+        if mask_src == "onnx-cloth":
+            notes.append("自拍/摄像头照片：使用预训练上装分割（ONNX）+ 引导滤波提取旧衣轮廓。")
+        elif mask_src != "official-parse":
+            notes.append("未提供官方分析图，旧衣轮廓由轻量人体解析估计，边缘可能不够精细。")
+        if abs(float(fit) - 1.0) > 1e-3:
+            notes.append("版型滑杆已按比例调整纹理缩放；纹理迁移不改变衣服外轮廓。")
+        if old_hem is None:
+            notes.append("未能精确识别旧衣下摆，纹理按躯干范围覆盖。")
 
-        def sleeve(sh, elbow, wrist, v_el, v_wr, side):
-            d_wr = wrist - sh
-            wrist_ok = (v_wr > 0.45
-                        and float(np.dot(d_wr, lat * side)) > 0.18 * sw
-                        and float(np.dot(d_wr, -up)) > 0.5 * sw)
-            if wrist_ok:
-                return (elbow + (wrist - elbow) * 0.80,
-                        sh + (wrist - sh) * 0.45 + lat * side * 0.10 * sw)
-            d_el = elbow - sh
-            straight_out = float(np.dot(d_el, lat * side)) > 0.12 * sw
-            if v_el > 0.35 and np.linalg.norm(d_el) > 0.30 * sw and straight_out:
-                return elbow + d_el * 0.55, sh + d_el * 0.5 + lat * side * 0.10 * sw
-            # 手臂下垂或被身体遮挡：袖子沿身体侧面垂直向下
-            return (sh + lat * side * 0.30 * sw - up * 0.95 * sw,
-                    sh + lat * side * 0.26 * sw - up * 0.48 * sw)
-
-        l_end, l_mid = sleeve(lsh, lel, P[L_WR], V[L_EL], V[L_WR], +1)
-        r_end, r_mid = sleeve(rsh, rel, P[R_WR], V[R_EL], V[R_WR], -1)
-
-        if mid_hip is not None:
-            l_hem = lhip + lat * 0.05 * sw - up * 0.02 * sw
-            r_hem = rhip - lat * 0.05 * sw - up * 0.02 * sw
-        else:
-            base = mid_sh - up * 1.15 * sw        # 半身照：按肩宽推算下摆
-            l_hem = base + lat * 0.24 * sw
-            r_hem = base - lat * 0.24 * sw
-        hem_mid = (l_hem + r_hem) / 2.0
-        # 三个下摆锚点对齐到同一水平线，避免 TPS 把下摆拉成锯齿
-        hy = float(max(l_hem[1], r_hem[1], hem_mid[1]))
-        l_hem[1] = r_hem[1] = hem_mid[1] = hy
-        chest = mid_sh * 0.55 + hem_mid * 0.45
-
-        anchors = np.array([lsh, rsh, neck, chest, l_end, r_end, l_mid, r_mid,
-                            l_hem, r_hem, hem_mid], np.float32)
-        return anchors, sw, lat, up, mid_sh
-
-    # ------------------------------------------------------------------ 主流程
-    def tryon(self, bgr: np.ndarray, garment: dict, opts: dict | None = None):
-        opts = opts or {}
-        t0 = time.perf_counter()
-
-        img, gained, gain_info = self.auto_gain(bgr) if opts.get("auto_gain", True) else (bgr, False, {})
-        fast = bool(opts.get("fast", False))
-        h, w = img.shape[:2]
-        mask = self.person_mask(img)
-        people = self.detect_people(img, multi=bool(opts.get("multi", False)),
-                                    fast=fast, mask=mask)
-        multi_info = {"requested": bool(opts.get("multi", False)), "detected": len(people)}
-        if multi_info["requested"] and len(people) < 2:
-            multi_info["note"] = "未找到第二个人，已按单人处理"
-
-        result = img.astype(np.float32).copy()
-        canvas = img.astype(np.float32).copy()
-        info_people = []
-
-        g_rgba = garment["image"]
-        g_src = np.array([garment["anchors"][k] for k in ANCHOR_KEYS], np.float32)
-
-        for person in people:
-            pts = person["landmarks"]
-            vis = [p[2] for p in pts]
-            dst, sw, lat, up, mid_sh = self._anchors(pts, w, h)
-
-            # 多人时按个体框单独分割，避免服装越界贴到旁人身上
-            pmask = self.person_mask_in_box(img, person["box"]) if len(people) > 1 else mask
-
-            pad = 0.35 * sw
-            bbox = (dst[:, 0].min() - pad, dst[:, 1].min() - pad,
-                    dst[:, 0].max() + pad, dst[:, 1].max() + pad)
-
-            color, alpha = warp_rgba(g_rgba, g_src, dst, (h, w), bbox)
-            if color is None:
-                continue
-
-            alpha = (alpha / 255.0).astype(np.float32)
-            alpha = (alpha * pmask).astype(np.float32)  # 不画到背景上
-            alpha = (alpha * self._body_region((h, w), dst, sw)).astype(np.float32)
-            # 颈部以上不覆盖（保护脸与头发）
-            neck_y = float(dst[2][1])
-            nose_y = float(pts[NOSE][1]) if vis[NOSE] > 0.3 else neck_y - 0.55 * sw
-            margin = 0.18 * max(1.0, neck_y - nose_y)
-            cut_base = neck_y - margin
-            cut = np.clip((np.arange(h, dtype=np.float32)[:, None] - cut_base) / (0.04 * sw + 1e-6), 0, 1)
-            alpha = (alpha * cut).astype(np.float32)
-            if fast:
-                alpha = cv2.GaussianBlur(alpha, (0, 0), 1.0)
-            else:
-                alpha = cv2.bilateralFilter(np.ascontiguousarray(alpha), 7, 45, 45)
-                alpha = cv2.GaussianBlur(alpha, (0, 0), 1.1)
-
-            color = color if fast else self._harmonize(color, alpha, canvas, pmask)
-
-            # 服装在身体上的投影阴影，减轻“贴纸感”
-            shadow = cv2.GaussianBlur(np.roll(alpha, 9, axis=0), (0, 0), 11)
-            result = result * (1.0 - 0.28 * np.clip(shadow, 0, 1)[:, :, None])
-
-            a3 = alpha[:, :, None]
-            result = result * (1 - a3) + color * a3
-
-            # 还原双手：仅当手腕在身体外侧时重贴，且只贴回肤色像素
-            for idx in (L_WR, R_WR):
-                if vis[idx] > 0.5:
-                    wr = np.array(pts[idx][:2], np.float32)
-                    rel_v = wr - mid_sh
-                    inside = (abs(float(np.dot(rel_v, lat))) < 0.40 * sw
-                              and -0.12 * sw < float(np.dot(rel_v, -up)) < 1.15 * sw)
-                    if not inside:
-                        self._restore_circle(result, canvas, wr[0], wr[1],
-                                             max(6, int(0.075 * sw)))
-
-            # 单人置信度
-            need = [L_SH, R_SH, L_HIP, R_HIP]
-            pose_conf = float(np.mean([vis[i] for i in need]))
-            solid = float((alpha > 0.5).sum() / max(1, (alpha > 0.02).sum()))
-            # 真正有意义的指标：服装实际落在人体上的比例
-            on_body = float(((alpha > 0.5) & (pmask > 0.5)).sum() / max(1, (alpha > 0.5).sum()))
-            info_people.append({
-                "pose_conf": round(pose_conf, 3),
-                "coverage": round(on_body, 3),
-                "solidity": round(solid, 3),
-                "shoulder_px": round(sw, 1),
-                # 肩宽占图像短边的比例，用于与分辨率无关的尺度评价
-                "scale_ratio": round(sw / max(1.0, float(min(w, h))), 4),
-            })
-
-        result = np.clip(result, 0, 255).astype(np.uint8)
-
-        if opts.get("show_skeleton", False):
-            self._draw_skeleton(result, people)
-        if opts.get("show_mask", False):
-            self._draw_mask(result, mask)
-
-        ms = int((time.perf_counter() - t0) * 1000)
-        conf = self._confidence(info_people, len(people))
-        return result, {
-            "confidence": conf,
-            "persons": len(people),
-            "multi": multi_info,
-            "persons_detail": info_people,
-            "gain": gain_info,
-            "ms": ms,
-            "size": [w, h],
+        metrics = {
+            "composite": round(composite * 100, 1),
+            "keypoint": round(key_conf * 100, 1),
+            "fit": round(fit_score * 100, 1),
+            "protect": round(protect_score * 100, 1),
+            "old_removed": round(removed * 100, 1),
         }
-
-    # ------------------------------------------------------------------ 融合
-    @staticmethod
-    def _body_region(shape, anchors, sw):
-        """躯干四边形 + 双臂管状区域，用来裁掉 TPS 拉出来的腋下楔形。"""
-        h, w = shape
-        m = np.zeros((h, w), np.uint8)
-        poly = np.array([anchors[0], anchors[1], anchors[9], anchors[8]], np.int32)
-        cv2.fillConvexPoly(m, poly, 255)
-        th = max(8, int(0.38 * sw))
-        for sh, end in ((anchors[0], anchors[4]), (anchors[1], anchors[5])):
-            cv2.line(m, tuple(np.int32(sh)), tuple(np.int32(end)), 255, th)
-            cv2.circle(m, tuple(np.int32(end)), th // 2 + 2, 255, -1)
-        m = cv2.GaussianBlur(m, (0, 0), 4.0).astype(np.float32) / 255.0
-        return np.clip(m * 1.15, 0, 1)
-
-    @staticmethod
-    def _harmonize(color: np.ndarray, alpha: np.ndarray, base: np.ndarray, mask: np.ndarray):
-        sel = alpha > 0.6
-        if sel.sum() < 200:
-            return color
-        lab_c = cv2.cvtColor(np.clip(color, 0, 255).astype(np.uint8), cv2.COLOR_BGR2LAB).astype(np.float32)
-        lab_b = cv2.cvtColor(np.clip(base, 0, 255).astype(np.uint8), cv2.COLOR_BGR2LAB).astype(np.float32)
-        ref = sel & (mask > 0.55)
-        if ref.sum() < 200:
-            return color
-        d = lab_b[ref].mean(0) - lab_c[sel].mean(0)
-        lab_c[..., 0] = np.where(sel, lab_c[..., 0] + d[0] * 0.25, lab_c[..., 0])
-        lab_c[..., 1] = np.where(sel, lab_c[..., 1] + d[1] * 0.45, lab_c[..., 1])
-        lab_c[..., 2] = np.where(sel, lab_c[..., 2] + d[2] * 0.45, lab_c[..., 2])
-        out = cv2.cvtColor(np.clip(lab_c, 0, 255).astype(np.uint8), cv2.COLOR_LAB2BGR)
-        return out.astype(np.float32)
-
-    @staticmethod
-    def _restore_circle(dst: np.ndarray, src: np.ndarray, cx, cy, r):
-        """把手部区域贴回原图，但只贴肤色像素，避免在衣服上打洞。"""
-        h, w = dst.shape[:2]
-        x0, x1 = max(0, int(cx - r)), min(w, int(cx + r))
-        y0, y1 = max(0, int(cy - r)), min(h, int(cy + r))
-        if x1 <= x0 or y1 <= y0:
-            return
-        yy, xx = np.mgrid[y0:y1, x0:x1]
-        d = np.sqrt((xx - cx) ** 2 + (yy - cy) ** 2)
-        a = np.clip((r - d) / (0.35 * r + 1e-6), 0, 1).astype(np.float32)
-
-        patch = src[y0:y1, x0:x1].astype(np.uint8)
-        ycc = cv2.cvtColor(patch, cv2.COLOR_BGR2YCrCb)
-        skin = ((ycc[..., 1] > 133) & (ycc[..., 1] < 182) &
-                (ycc[..., 2] > 80) & (ycc[..., 2] < 140)).astype(np.float32)
-        skin = cv2.GaussianBlur(skin, (5, 5), 2.0)
-        a = (a * skin)[:, :, None]
-
-        dst[y0:y1, x0:x1] = dst[y0:y1, x0:x1] * (1 - a) + patch * a
-
-    @staticmethod
-    def _confidence(detail, n_people):
-        if not detail:
-            return {"overall": 0.0, "pose": 0.0, "fit": 0.0, "coverage": 0.0, "level": "未检出人体"}
-        pose = float(np.mean([d["pose_conf"] for d in detail]))
-        cover = float(np.mean([d["coverage"] for d in detail]))
-        # 尺度项按“肩宽/图像短边”的比例评价，保证同一构图换分辨率得分不变；
-        # 0.20 视为构图合理，低于该值（人太远）线性扣分。
-        fit = float(np.mean([min(1.0, d.get("scale_ratio", 0.0) / 0.20) for d in detail]))
-        overall = 0.55 * pose + 0.30 * cover + 0.15 * fit
-        level = "高" if overall >= 0.75 else ("中" if overall >= 0.5 else "低")
+        ys, xs = np.nonzero(a > 0.05)
+        roi = (int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())) if xs.size else (0, 0, 0, 0)
+        debug = {
+            "target_pts": dst_pts, "src_pts": src_pts, "names": names,
+            "tg": tg, "alpha": a, "old_mask": old_mask, "skin": None,
+            "garment_roi": roi, "mask_source": mask_src,
+            "color": color, "M": _M,
+        }
         return {
-            "overall": round(overall, 3),
-            "pose": round(pose, 3),
-            "coverage": round(cover, 3),
-            "fit": round(fit, 3),
-            "level": level,
-            "persons": n_people,
+            "image": comp, "metrics": metrics, "notes": notes,
+            "old_hem": old_hem, "mask_source": mask_src, "debug": debug,
         }
 
-    # ------------------------------------------------------------------ 可视化
-    @staticmethod
-    def _draw_skeleton(img, people):
-        edges = mp_pose.POSE_CONNECTIONS
-        for p in people:
-            pts = p["landmarks"]
-            for a, b in edges:
-                if a < len(pts) and b < len(pts):
-                    pa = (int(pts[a][0]), int(pts[a][1]))
-                    pb = (int(pts[b][0]), int(pts[b][1]))
-                    cv2.line(img, pa, pb, (99, 199, 255), 2, cv2.LINE_AA)
-            for x, y, v in pts:
-                if v > 0.4:
-                    cv2.circle(img, (int(x), int(y)), 3, (58, 122, 255), -1, cv2.LINE_AA)
+    # ------------------------------------------------------------ 对外接口
+    def try_on_preset(self, person_id, garment_id, fit=1.0):
+        t0 = time.perf_counter()
+        rgb, pose, seg, parse_rgb = self.person(person_id)
+        garment = self.garment(garment_id)
+        anchors = self.garments[garment_id]["anchors"]
+        res = self._render(rgb, pose, seg, parse_rgb, garment, anchors, fit=fit)
+        res["elapsed_ms"] = int((time.perf_counter() - t0) * 1000)
+        return res
 
-    @staticmethod
-    def _draw_mask(img, mask):
-        overlay = img.copy()
-        overlay[mask > 0.5] = (120, 220, 190)
-        cv2.addWeighted(overlay, 0.35, img, 0.65, 0, img)
+    def try_on_upload(self, rgb, garment_id, fit=1.0, parse_rgb=None):
+        t0 = time.perf_counter()
+        rgb = np.ascontiguousarray(rgb[:, :, :3], dtype=np.uint8)
+        pose = self.pose.estimate(rgb)
+        seg = self.seg.segments(rgb)
+        if seg is None:
+            raise TryOnError(f"人体解析不可用：{self.seg.reason}")
+        garment = self.garment(garment_id)
+        anchors = self.garments[garment_id]["anchors"]
+        res = self._render(rgb, pose, seg, parse_rgb, garment, anchors, fit=fit)
+        res["elapsed_ms"] = int((time.perf_counter() - t0) * 1000)
+        return res
+
+    def try_on_upload_garment(self, rgb, garment_rgb, garment_alpha=None, fit=1.0,
+                              neck_w=0.36, neck_d=0.105):
+        """使用用户上传的服装图（自动抠图/分析锚点）。"""
+        t0 = time.perf_counter()
+        rgb = np.ascontiguousarray(rgb[:, :, :3], dtype=np.uint8)
+        alpha = extract_alpha(garment_rgb, garment_alpha)
+        # 裁剪并限制尺寸
+        ys, xs = np.nonzero(alpha > 127)
+        y0, y1, x0, x1 = ys.min(), ys.max() + 1, xs.min(), xs.max() + 1
+        pad = int(0.02 * max(x1 - x0, y1 - y0))
+        H, W = alpha.shape
+        x0, y0 = max(0, x0 - pad), max(0, y0 - pad)
+        x1, y1 = min(W, x1 + pad), min(H, y1 + pad)
+        rgb_c = garment_rgb[y0:y1, x0:x1]
+        a_c = alpha[y0:y1, x0:x1]
+        scale = min(1.0, 720.0 / max(rgb_c.shape[:2]))
+        if scale < 1.0:
+            nw, nh = max(1, round(rgb_c.shape[1] * scale)), max(1, round(rgb_c.shape[0] * scale))
+            rgb_c = cv2.resize(rgb_c, (nw, nh), interpolation=cv2.INTER_AREA)
+            a_c = cv2.resize(a_c, (nw, nh), interpolation=cv2.INTER_NEAREST)
+        result = analyze_garment(a_c, {"w": neck_w, "d": neck_d})
+        garment = np.dstack([rgb_c, result["alpha"]])
+        anchors = result["anchors"]
+        pose = self.pose.estimate(rgb)
+        seg = self.seg.segments(rgb)
+        if seg is None:
+            raise TryOnError(f"人体解析不可用：{self.seg.reason}")
+        res = self._render(rgb, pose, seg, None, garment, anchors, fit=fit)
+        res["elapsed_ms"] = int((time.perf_counter() - t0) * 1000)
+        return res

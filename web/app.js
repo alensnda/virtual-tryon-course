@@ -1,457 +1,511 @@
-/* 前端交互：图片 / 视频 / 摄像头 三种输入 */
-const S = {
-  mode: "image",
-  garment: null,
-  file: null,
-  videoFile: null,
-  ws: null,
-  stream: null,
-  busy: false,
-  frames: 0,
-  fps: 0,
-  lastT: performance.now(),
-  raf: null,
-  timer: null,
-};
+/* 衣镜 · 虚拟试衣 前端逻辑 */
+(() => {
+  "use strict";
 
-const $ = (id) => document.getElementById(id);
-const el = (tag, cls, html) => {
-  const n = document.createElement(tag);
-  if (cls) n.className = cls;
-  if (html !== undefined) n.innerHTML = html;
-  return n;
-};
+  const $ = (id) => document.getElementById(id);
+  const state = {
+    catalog: null,
+    garment: null,
+    person: null,
+    fit: 1.0,
+    uploadFile: null,
+    uploadUrl: null,
+    parseFile: null,
+    result: null,
+    busy: false,
+    cameraStream: null,
+    facing: "user",
+    garmentFilter: "all",
+    garmentQuery: "",
+    garmentPage: 1,
+    garmentPageSize: 6,
+    garmentTotalPages: 1,
+  };
 
-/* ---------------- 初始化 ---------------- */
-async function boot() {
-  try {
-    const h = await (await fetch("/api/health")).json();
-    $("engineStatus").textContent = `模型就绪 · 服装 ${h.garments} 套`;
-  } catch {
-    $("engineStatus").textContent = "服务未连接";
+  const els = {
+    statusPill: $("statusPill"), statusText: $("statusText"),
+    garmentGrid: $("garmentGrid"), garmentHint: $("garmentHint"), garmentCount: $("garmentCount"),
+    garmentFilters: $("garmentFilters"), garmentSearch: $("garmentSearch"), garmentPager: $("garmentPager"),
+    personRow: $("personRow"), dropZone: $("dropZone"), fileInput: $("fileInput"),
+    chooseFile: $("chooseFile"), openCamera: $("openCamera"),
+    uploadFile: $("uploadFile"), uploadThumb: $("uploadThumb"), uploadName: $("uploadName"), uploadInfo: $("uploadInfo"),
+    clearUpload: $("clearUpload"), parseInput: $("parseInput"), parseName: $("parseName"),
+    fitRange: $("fitRange"), fitLabel: $("fitLabel"), generateBtn: $("generateBtn"), generateText: $("generateText"), spinner: $("spinner"),
+    beforeImg: $("beforeImg"), afterImg: $("afterImg"), afterLayer: $("afterLayer"), stageEmpty: $("stageEmpty"),
+    compareRange: $("compareRange"), compareHandle: $("compareHandle"), badgeAfter: $("badgeAfter"),
+    chipSize: $("chipSize"), chipTime: $("chipTime"), chipSource: $("chipSource"),
+    notesList: $("notesList"), notesBox: $("notesBox"),
+    cameraModal: $("cameraModal"), cameraVideo: $("cameraVideo"), closeCamera: $("closeCamera"),
+    switchCamera: $("switchCamera"), snapBtn: $("snapBtn"),
+  };
+
+  /* ---------------- 状态 ---------------- */
+  function setStatus(text, mode = "ok") {
+    els.statusText.textContent = text;
+    els.statusPill.classList.toggle("loading", mode === "loading");
+    els.statusPill.classList.toggle("error", mode === "error");
   }
 
-  const { items } = await (await fetch("/api/garments")).json();
-  renderGarments(items);
-  if (items.length) selectGarment(items[0].id);
+  function setBusy(busy) {
+    state.busy = busy;
+    els.generateBtn.disabled = busy;
+    els.generateBtn.classList.toggle("busy", busy);
+    els.generateText.textContent = busy ? "正在生成…" : "生成换装结果";
+  }
 
-  document.querySelectorAll(".tab").forEach((t) => {
-    t.addEventListener("click", () => {
-      document.querySelectorAll(".tab").forEach((x) => x.classList.remove("active"));
-      t.classList.add("active");
-      S.mode = t.dataset.mode;
-      stopCamera();
-      renderMode();
+  /* ---------------- 目录渲染 ---------------- */
+  async function loadCatalog() {
+    setStatus("正在连接服务", "loading");
+    try {
+      const res = await fetch("/api/catalog");
+      if (!res.ok) throw new Error("目录接口返回 " + res.status);
+      state.catalog = await res.json();
+      state.garment = state.catalog.defaults.garment;
+      state.person = state.catalog.defaults.person;
+      els.garmentCount.textContent = state.catalog.garments.length;
+      updateFilterLabels();
+      renderGarments();
+      renderPersons();
+      applyPresetImage();
+      setStatus("模型就绪", "ok");
+      // 首次自动生成一张默认示例
+      setTimeout(() => runTryOn(true), 120);
+    } catch (err) {
+      setStatus("服务不可用", "error");
+      showNotes(["无法加载试衣服务：" + err.message, "请确认已运行 python app.py 并刷新页面。"], true);
+      els.stageEmpty.querySelector("b").textContent = "无法加载服务";
+      els.stageEmpty.querySelector("span").textContent = "请先启动本地 Web 服务";
+    }
+  }
+
+  function garmentById(id) { return state.catalog.garments.find((g) => g.id === id); }
+  function personById(id) { return state.catalog.persons.find((p) => p.id === id); }
+
+  const FILTER_LABELS = { all: "全部", short: "短袖", long: "长袖", sleeveless: "无袖" };
+
+  function filteredGarments() {
+    const q = state.garmentQuery.trim().toLowerCase();
+    return state.catalog.garments.filter((g) => {
+      const byType = state.garmentFilter === "all" || g.sleeve_type === state.garmentFilter;
+      const hay = `${g.name} ${g.desc || ""}`.toLowerCase();
+      return byType && (!q || hay.includes(q));
     });
-  });
-
-  renderMode();
-}
-
-function renderGarments(items) {
-  const grid = $("garmentGrid");
-  grid.innerHTML = "";
-  items.forEach((it) => {
-    const c = el("div", "gcard");
-    c.dataset.id = it.id;
-    c.innerHTML = `<img src="/garments/${it.thumb}" alt="${it.name}">
-      <div class="gname">${it.name}</div><div class="gtag">${it.tag}</div>`;
-    c.title = it.desc || "";
-    c.addEventListener("click", () => selectGarment(it.id));
-    grid.appendChild(c);
-  });
-}
-
-function selectGarment(id) {
-  const changed = S.garment !== id;
-  S.garment = id;
-  document.querySelectorAll(".gcard").forEach((c) =>
-    c.classList.toggle("active", c.dataset.id === id));
-  if (S.ws && S.ws.readyState === 1) sendConfig();
-  // 已上传图片时，换制服直接重跑，不用再点按钮
-  if (changed && S.mode === "image" && S.file && $("runBtn") && !$("runBtn").disabled) {
-    runImage();
-  }
-}
-
-function opts() {
-  return {
-    auto_gain: $("optGain").checked,
-    multi: $("optMulti").checked,
-    show_skeleton: $("optSkeleton").checked,
-    show_mask: $("optMask").checked,
-  };
-}
-
-/* ---------------- 模式切换 ---------------- */
-function renderMode() {
-  const block = $("modeBlock");
-  const body = $("stageBody");
-  const title = $("stageTitle");
-  const actions = $("stageActions");
-  block.innerHTML = "";
-  actions.innerHTML = "";
-  $("metrics").innerHTML = "";
-
-  if (S.mode === "image") {
-    title.textContent = "图片试衣";
-    block.innerHTML = `
-      <div class="block-title"><span>上传照片</span></div>
-      <div class="drop" id="drop">
-        <strong>点击选择或拖入人像</strong>
-        <span>JPG / PNG，建议上半身正面</span>
-      </div>
-      <div class="file-name" id="fileName"></div>
-      <button class="btn" id="runBtn" disabled>生成换装结果</button>
-      <div class="hint">识别顺序：人体框 → 33 关键点 → 人像分割 → 服装 TPS 贴合 → 色调融合</div>`;
-    body.innerHTML = `<div class="empty" id="empty">
-        <div class="empty-ring"></div>
-        <p>在左侧选择制服并上传一张人像照片</p>
-        <span>支持 JPG / PNG，建议全身或上半身正面照</span></div>`;
-    bindImage();
-  } else if (S.mode === "video") {
-    title.textContent = "视频试衣";
-    block.innerHTML = `
-      <div class="block-title"><span>上传视频</span></div>
-      <div class="drop" id="drop2">
-        <strong>点击选择或拖入视频</strong>
-        <span>MP4 / AVI，建议 10 秒以内</span>
-      </div>
-      <div class="file-name" id="fileName"></div>
-      <div class="row"><label>帧间隔</label>
-        <select id="stride">
-          <option value="5">每 5 帧处理（最快）</option>
-          <option value="3" selected>每 3 帧处理（均衡）</option>
-          <option value="1">逐帧处理（最精细）</option>
-        </select>
-      </div>
-      <button class="btn" id="runBtn" disabled>开始处理</button>
-      <div class="progress"><i id="bar"></i></div>
-      <div class="hint" id="vHint">逐帧推理在本机约 8–15 FPS，请耐心等待。</div>`;
-    body.innerHTML = `<div class="empty" id="empty">
-        <div class="empty-ring"></div>
-        <p>上传视频后开始逐帧换装</p>
-        <span>处理完成后可直接在页面播放结果</span></div>`;
-    bindVideo();
-  } else {
-    title.textContent = "摄像头实时试衣";
-    block.innerHTML = `
-      <div class="block-title"><span>实时预览</span></div>
-      <button class="btn" id="camBtn">开启摄像头</button>
-      <div class="hint">浏览器会请求摄像头权限。画面在本地推理，不上传服务器外网。</div>`;
-    body.innerHTML = `<div class="empty" id="empty">
-        <div class="empty-ring"></div>
-        <p>点击左侧「开启摄像头」开始实时换装</p>
-        <span>建议距离摄像头 1–1.5 米，露出肩膀</span></div>`;
-    bindCamera();
-  }
-}
-
-/* ---------------- 图片 ---------------- */
-function bindImage() {
-  const drop = $("drop");
-  const input = el("input");
-  input.type = "file";
-  input.accept = "image/*";
-
-  drop.addEventListener("click", () => input.click());
-  drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("over"); });
-  drop.addEventListener("dragleave", () => drop.classList.remove("over"));
-  drop.addEventListener("drop", (e) => {
-    e.preventDefault(); drop.classList.remove("over");
-    const f = e.dataTransfer.files[0];
-    if (f) setImageFile(f);
-  });
-  input.addEventListener("change", () => input.files[0] && setImageFile(input.files[0]));
-
-  $("runBtn").addEventListener("click", runImage);
-
-  function setImageFile(f) {
-    S.file = f;
-    $("fileName").textContent = f.name;
-    $("runBtn").disabled = false;
-    showComparePreview(f);
-  }
-}
-
-function showComparePreview(file) {
-  const url = URL.createObjectURL(file);
-  $("stageBody").innerHTML = `<div class="compare" id="cmp">
-      <img class="before" src="${url}" alt="原图">
-      <img class="after" src="${url}" style="clip-path: inset(0 100% 0 0);" alt="结果">
-      <div class="slider" id="slider" style="left:50%"></div>
-      <span class="tag-l">换装结果</span><span class="tag-r">原图</span>
-    </div>`;
-  bindSlider();
-}
-
-let sliderDrag = null;
-
-function bindSlider() {
-  if (sliderDrag) {                       // 注销上一次的全局监听，避免累积
-    window.removeEventListener("pointermove", sliderDrag.move);
-    window.removeEventListener("pointerup", sliderDrag.up);
-    sliderDrag = null;
-  }
-  const cmp = $("cmp"), slider = $("slider"), after = cmp.querySelector(".after");
-  const state = { drag: false };
-  const move = (e) => {
-    if (!state.drag) return;
-    const r = cmp.getBoundingClientRect();
-    const x = Math.min(Math.max((e.clientX ?? e.touches[0].clientX) - r.left, 0), r.width);
-    const p = (x / r.width) * 100;
-    slider.style.left = p + "%";
-    after.style.clipPath = `inset(0 ${100 - p}% 0 0)`;
-  };
-  const up = () => { state.drag = false; };
-  slider.addEventListener("pointerdown", () => (state.drag = true));
-  window.addEventListener("pointermove", move);
-  window.addEventListener("pointerup", up);
-  cmp.addEventListener("pointerdown", (e) => { state.drag = true; move(e); });
-  sliderDrag = { move, up };
-}
-
-async function runImage() {
-  if (!S.file) return;
-  const btn = $("runBtn");
-  btn.disabled = true;
-  btn.innerHTML = '<span class="spin"></span>推理中';
-  const fd = new FormData();
-  fd.append("image", S.file);
-  fd.append("garment", S.garment);
-  const o = opts();
-  fd.append("auto_gain", o.auto_gain ? "1" : "0");
-  fd.append("multi", o.multi ? "1" : "0");
-  fd.append("show_skeleton", o.show_skeleton ? "1" : "0");
-  fd.append("show_mask", o.show_mask ? "1" : "0");
-
-  try {
-    const r = await fetch("/api/tryon", { method: "POST", body: fd });
-    const j = await r.json();
-    if (j.error) throw new Error(j.error);
-
-    const before = $("cmp").querySelector(".before").src;
-    $("stageBody").innerHTML = `<div class="compare" id="cmp">
-        <img class="before" src="${before}" alt="原图">
-        <img class="after" src="${j.url}?t=${Date.now()}" alt="结果">
-        <div class="slider" id="slider" style="left:50%"></div>
-        <span class="tag-l">换装结果</span><span class="tag-r">原图</span>
-      </div>`;
-    bindSlider();
-    showMetrics(j.info);
-  } catch (e) {
-    alert("处理失败：" + e.message);
-  } finally {
-    btn.disabled = false;
-    btn.textContent = "生成换装结果";
-  }
-}
-
-/* ---------------- 视频 ---------------- */
-function bindVideo() {
-  const drop = $("drop2");
-  const input = el("input");
-  input.type = "file";
-  input.accept = "video/*";
-  drop.addEventListener("click", () => input.click());
-  drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("over"); });
-  drop.addEventListener("dragleave", () => drop.classList.remove("over"));
-  drop.addEventListener("drop", (e) => {
-    e.preventDefault(); drop.classList.remove("over");
-    if (e.dataTransfer.files[0]) setVideo(e.dataTransfer.files[0]);
-  });
-  input.addEventListener("change", () => input.files[0] && setVideo(input.files[0]));
-
-  function setVideo(f) {
-    S.videoFile = f;
-    $("fileName").textContent = f.name;
-    $("runBtn").disabled = false;
-    $("stageBody").innerHTML = `<video src="${URL.createObjectURL(f)}" controls></video>`;
   }
 
-  $("runBtn").addEventListener("click", runVideo);
-}
-
-async function runVideo() {
-  if (!S.videoFile) return;
-  const btn = $("runBtn");
-  btn.disabled = true;
-  btn.innerHTML = '<span class="spin"></span>处理中';
-  const fd = new FormData();
-  fd.append("video", S.videoFile);
-  fd.append("garment", S.garment);
-  fd.append("stride", $("stride").value);
-  const o = opts();
-  fd.append("auto_gain", o.auto_gain ? "1" : "0");
-  fd.append("multi", o.multi ? "1" : "0");
-
-  try {
-    const res = await fetch("/api/video", { method: "POST", body: fd });
-    const payload = await res.json();
-    if (payload.error) throw new Error(payload.error);
-    if (payload.notice) $("vHint").textContent = payload.notice;
-    await pollJob(payload.job_id);
-  } catch (e) {
-    alert("处理失败：" + e.message);
-  } finally {
-    btn.disabled = false;
-    btn.textContent = "开始处理";
+  function updateFilterLabels() {
+    const all = state.catalog.garments;
+    for (const chip of els.garmentFilters.querySelectorAll(".filter-chip")) {
+      const f = chip.dataset.filter;
+      const n = f === "all" ? all.length : all.filter((g) => g.sleeve_type === f).length;
+      chip.innerHTML = `${FILTER_LABELS[f] || f}<i class="filter-count">${n}</i>`;
+    }
   }
-}
 
-async function pollJob(id) {
-  while (true) {
-    await new Promise((r) => setTimeout(r, 700));
-    const j = await (await fetch(`/api/job/${id}`)).json();
-    if (j.error) throw new Error(j.error);
-    $("bar").style.width = (j.progress || 0) + "%";
-    $("vHint").textContent = `已处理 ${j.processed || 0} 帧 · ${(j.progress || 0).toFixed(1)}%`;
-    if (j.status === "done") {
-      $("stageBody").innerHTML = `<video src="${j.url}?t=${Date.now()}" controls autoplay loop></video>`;
-      $("vHint").textContent = `完成 · 共 ${j.frames} 帧`;
-      $("metrics").innerHTML = metricHtml([
-        ["平均置信度", j.avg_confidence, true],
-        ["处理帧数", j.frames, false],
-        ["服装", S.garment, false],
-        ["状态", "完成", false],
-      ]);
+  function renderGarments() {
+    els.garmentGrid.innerHTML = "";
+    const list = filteredGarments();
+    const pageSize = state.garmentPageSize;
+    const totalPages = Math.max(1, Math.ceil(list.length / pageSize));
+    const page = Math.min(Math.max(1, state.garmentPage), totalPages);
+    state.garmentPage = page;
+    state.garmentTotalPages = totalPages;
+    if (!list.length) {
+      const empty = document.createElement("div");
+      empty.className = "garment-empty";
+      empty.textContent = "没有匹配的服装，换个关键词或筛选条件试试。";
+      els.garmentGrid.appendChild(empty);
+      renderGarmentPager(0, totalPages, page);
+      updateGarmentHint();
       return;
     }
-    if (j.status === "error") throw new Error(j.message || "处理失败");
+    const pageItems = list.slice((page - 1) * pageSize, page * pageSize);
+    for (const g of pageItems) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "garment-card" + (g.id === state.garment ? " active" : "");
+      btn.dataset.id = g.id;
+      btn.innerHTML = `
+        <div class="garment-thumb"><img src="${escapeAttr(g.thumb)}" alt="${escapeAttr(g.name)}" loading="lazy"></div>
+        <div class="garment-name">${escapeHtml(g.name)}</div>
+        <div class="garment-desc">${escapeHtml(g.desc || "")}</div>`;
+      btn.addEventListener("click", () => {
+        if (state.busy || state.garment === g.id) return;
+        state.garment = g.id;
+        renderGarments();
+        updateGarmentHint();
+        clearResult();
+        runTryOn(true);
+      });
+      els.garmentGrid.appendChild(btn);
+    }
+    renderGarmentPager(list.length, totalPages, page);
+    updateGarmentHint();
   }
-}
 
-/* ---------------- 摄像头 ---------------- */
-function bindCamera() {
-  const btn = $("camBtn");
-  btn.addEventListener("click", async () => {
-    if (S.stream) {
-      stopCamera();
-      btn.textContent = "开启摄像头";
+  function renderGarmentPager(total, totalPages, page) {
+    if (!total) {
+      els.garmentPager.innerHTML = "";
       return;
     }
+    const tabs = [];
+    tabs.push(`<button type="button" class="page-btn arrow" data-page="${page - 1}" aria-label="上一页" ${page <= 1 ? "disabled" : ""}>‹</button>`);
+    for (let i = 1; i <= totalPages; i++) {
+      tabs.push(`<button type="button" class="page-btn ${i === page ? "active" : ""}" data-page="${i}" aria-label="第 ${i} 页" aria-current="${i === page ? "page" : "false"}">${i}</button>`);
+    }
+    tabs.push(`<button type="button" class="page-btn arrow" data-page="${page + 1}" aria-label="下一页" ${page >= totalPages ? "disabled" : ""}>›</button>`);
+    els.garmentPager.innerHTML = `<span class="page-info">第 ${page} / ${totalPages} 页 · 共 ${total} 件</span><div class="page-tabs" role="navigation" aria-label="服装翻页">${tabs.join("")}</div>`;
+  }
+
+  function updateGarmentHint() {
+    const g = garmentById(state.garment);
+    const label = { short: "短袖", long: "长袖", sleeveless: "无袖" };
+    els.garmentHint.textContent = g ? (label[g.sleeve_type] || "服装") : "服装";
+  }
+
+  function renderPersons() {
+    els.personRow.innerHTML = "";
+    for (const p of state.catalog.persons) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "person-card" + (state.person === p.id ? " active" : "");
+      btn.dataset.id = p.id;
+      btn.title = p.desc || p.name;
+      btn.innerHTML = `
+        <div class="person-avatar"><img src="${escapeAttr(p.thumb)}" alt="${escapeAttr(p.name)}" loading="lazy"></div>
+        <span class="person-label">${escapeHtml((p.name || "").split("·").pop().trim() || p.name)}</span>`;
+      btn.addEventListener("click", () => {
+        if (state.busy || state.person === p.id) return;
+        selectPresetPerson(p.id);
+      });
+      els.personRow.appendChild(btn);
+    }
+  }
+
+  function selectPresetPerson(id) {
+    state.person = id;
+    state.uploadFile = null;
+    state.parseFile = null;
+    els.parseInput.value = "";
+    els.parseName.textContent = "未选择";
+    els.uploadFile.hidden = true;
+    document.querySelectorAll(".person-card").forEach((el) => el.classList.toggle("active", el.dataset.id === id));
+    applyPresetImage();
+    clearResult();
+    runTryOn(true);
+  }
+
+  function applyPresetImage() {
+    const p = personById(state.person);
+    if (p) els.beforeImg.src = p.image;
+  }
+
+  /* ---------------- 上传 / 摄像头 ---------------- */
+  function useUploadFile(file, label) {
+    if (!file || !file.type.startsWith("image/")) {
+      showNotes(["请选择 JPG / PNG / WebP 图片。"], true);
+      return;
+    }
+    if (state.uploadUrl) URL.revokeObjectURL(state.uploadUrl);
+    state.uploadFile = file;
+    state.uploadUrl = URL.createObjectURL(file);
+    state.person = "upload";
+    state.parseFile = null;
+    els.parseInput.value = "";
+    els.parseName.textContent = "未选择";
+    document.querySelectorAll(".person-card").forEach((el) => el.classList.remove("active"));
+    els.uploadFile.hidden = false;
+    els.uploadThumb.src = state.uploadUrl;
+    els.uploadName.textContent = label || file.name || "camera.jpg";
+    els.uploadInfo.textContent = `${(file.size / 1024).toFixed(0)} KB · 本地图片`;
+    els.beforeImg.src = state.uploadUrl;
+    els.stageEmpty.querySelector("b").textContent = "点击「生成换装结果」开始试衣";
+    els.stageEmpty.querySelector("span").textContent = "首次推理会加载模型，约 1–3 秒";
+    clearResult();
+  }
+
+  function handleFiles(files) {
+    const f = files && files[0];
+    if (f) useUploadFile(f);
+  }
+
+  async function openCamera() {
+    els.cameraModal.hidden = false;
     await startCamera();
-    btn.textContent = "停止摄像头";
-  });
-}
-
-async function startCamera() {
-  try {
-    S.stream = await navigator.mediaDevices.getUserMedia({
-      video: { width: { ideal: 960 }, height: { ideal: 720 } }, audio: false,
-    });
-  } catch (e) {
-    alert("无法访问摄像头：" + e.message);
-    return;
   }
 
-  $("stageBody").innerHTML = `
-    <video id="preview" autoplay playsinline muted style="display:none"></video>
-    <canvas class="view" id="view"></canvas>`;
-  const preview = $("preview");
-  preview.srcObject = S.stream;
+  async function startCamera() {
+    stopCamera();
+    try {
+      state.cameraStream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: state.facing,
+          width: { ideal: 1280 },
+          height: { ideal: 960 },
+        },
+        audio: false,
+      });
+      els.cameraVideo.srcObject = state.cameraStream;
+      await els.cameraVideo.play().catch(() => {});
+    } catch (err) {
+      showNotes(["无法打开摄像头：" + err.message, "请检查浏览器权限，或改用「选择照片」上传人像。"], true);
+      closeCamera();
+    }
+  }
 
-  const cap = document.createElement("canvas");
-  const view = $("view");
-  const ctx = view.getContext("2d");
+  function stopCamera() {
+    if (state.cameraStream) {
+      state.cameraStream.getTracks().forEach((t) => t.stop());
+      state.cameraStream = null;
+    }
+    els.cameraVideo.srcObject = null;
+  }
 
-  S.ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws/camera");
-  S.ws.binaryType = "blob";
-  S.ws.onopen = () => sendConfig();
-  S.ws.onclose = () => { S.busy = false; S.ws = null; };
-  S.ws.onerror = () => { S.busy = false; };
-  S.ws.onmessage = async (ev) => {
-    if (typeof ev.data === "string") {
-      try {
-        const j = JSON.parse(ev.data);
-        $("metrics").innerHTML = metricHtml([
-          ["实时置信度", j.conf, true],
-          ["推理耗时", j.ms + " ms", false],
-          ["帧率", S.fps + " FPS", false],
-          ["模式", "摄像头", false],
-        ]);
-      } catch {}
-      S.busy = false;
+  function closeCamera() {
+    stopCamera();
+    els.cameraModal.hidden = true;
+  }
+
+  function snapCamera() {
+    const video = els.cameraVideo;
+    if (!video.videoWidth) {
+      showNotes(["摄像头画面尚未就绪，请稍候再拍。"], true);
       return;
     }
-    const bmp = await createImageBitmap(ev.data);
-    view.width = bmp.width;
-    view.height = bmp.height;
-    ctx.drawImage(bmp, 0, 0);
-    S.frames++;
-    const now = performance.now();
-    if (now - S.lastT > 1000) {
-      S.fps = Math.round((S.frames * 1000) / (now - S.lastT));
-      S.frames = 0;
-      S.lastT = now;
-    }
-  };
-
-  const loop = () => {
-    if (!S.stream) return;
-    if (!S.busy && S.ws.readyState === 1 && preview.videoWidth) {
-      S.busy = true;
-      const w = 560;
-      const h = Math.round((preview.videoHeight / preview.videoWidth) * w);
-      cap.width = w; cap.height = h;
-      cap.getContext("2d").drawImage(preview, 0, 0, w, h);
-      cap.toBlob((b) => b && S.ws.send(b), "image/jpeg", 0.72);
-    }
-    S.raf = requestAnimationFrame(loop);
-  };
-  loop();
-}
-
-function sendConfig() {
-  if (!S.ws || S.ws.readyState !== 1) return;
-  S.ws.send(JSON.stringify({ garment: S.garment, opts: opts() }));
-}
-
-function stopCamera() {
-  if (S.raf) cancelAnimationFrame(S.raf);
-  S.raf = null;
-  if (S.ws) { try { S.ws.close(); } catch {} S.ws = null; }
-  if (S.stream) { S.stream.getTracks().forEach((t) => t.stop()); S.stream = null; }
-  S.busy = false;
-  if (S.mode === "camera") renderMode();
-}
-
-/* ---------------- 指标 ---------------- */
-function metricHtml(items) {
-  return items.map(([k, v, bar]) => {
-    const pct = typeof v === "number" ? Math.round(v * 100) : 0;
-    const text = typeof v === "number" && bar ? (v * 100).toFixed(1) + "%" : v;
-    return `<div class="metric"><div class="k">${k}</div>
-      <div class="v">${text}</div>
-      ${bar ? `<div class="bar"><i style="width:${pct}%"></i></div>` : ""}</div>`;
-  }).join("");
-}
-
-function showMetrics(info) {
-  const c = info.confidence;
-  const chips = [
-    `<span class="chip">人数 <b>${info.persons}</b></span>`,
-    `<span class="chip">${info.size[0]}×${info.size[1]}</span>`,
-    `<span class="chip">${info.gain.gain ? "已自动增益" : "无需增益"}</span>`,
-  ];
-  if (info.multi && info.multi.requested && info.multi.detected < 2) {
-    chips.push(`<span class="chip" title="${info.multi.note || ""}">多人未生效 · 已按单人</span>`);
-  }
-  $("stageActions").innerHTML = chips.join("");
-
-  if (info.persons === 0) {
-    $("stageBody").innerHTML = `<div class="empty">
-        <div class="empty-ring"></div>
-        <p>未检出人体</p>
-        <span>请正对镜头、露出双肩，或换一张光线更均匀的照片</span></div>`;
+    const maxSide = 1280;
+    const scale = Math.min(1, maxSide / Math.max(video.videoWidth, video.videoHeight));
+    const w = Math.round(video.videoWidth * scale);
+    const h = Math.round(video.videoHeight * scale);
+    const canvas = document.createElement("canvas");
+    canvas.width = w; canvas.height = h;
+    const ctx = canvas.getContext("2d");
+    ctx.drawImage(video, 0, 0, w, h);
+    canvas.toBlob((blob) => {
+      if (!blob) return;
+      const file = new File([blob], `camera_${Date.now()}.jpg`, { type: "image/jpeg" });
+      useUploadFile(file, "摄像头照片");
+      closeCamera();
+    }, "image/jpeg", 0.92);
   }
 
-  $("metrics").innerHTML = metricHtml([
-    ["综合置信度", c.overall, true],
-    ["关键点置信度", c.pose, true],
-    ["服装覆盖率", c.coverage, true],
-    ["推理耗时", info.ms + " ms", false],
-  ]);
-}
+  /* ---------------- 试衣请求 ---------------- */
+  async function runTryOn(auto = false) {
+    if (state.busy) return;
+    if (!state.garment) return;
+    const isUpload = state.person === "upload" || !!state.uploadFile;
+    if (isUpload && !state.uploadFile) {
+      if (!auto) showNotes(["请先选择或拍摄一张人像照片。"], true);
+      return;
+    }
+    setBusy(true);
+    setStatus("正在推理", "loading");
+    els.stageEmpty.querySelector("b").textContent = "正在生成换装结果";
+    els.stageEmpty.querySelector("span").textContent = "CPU 推理通常需要 1–3 秒";
+    els.stageEmpty.classList.remove("hidden");
+    els.chipTime.textContent = "耗时 –";
+    els.chipSource.textContent = "解析 –";
 
-boot();
+    try {
+      let data;
+      if (isUpload) {
+        const fd = new FormData();
+        fd.append("person", state.uploadFile, state.uploadFile.name || "person.jpg");
+        fd.append("garment_id", state.garment);
+        fd.append("fit", String(state.fit));
+        if (state.parseFile) fd.append("parse", state.parseFile, state.parseFile.name);
+        const resp = await fetch("/api/tryon/upload", { method: "POST", body: fd });
+        data = await resp.json();
+        if (!resp.ok) throw new Error(data.detail || "试衣处理失败");
+      } else {
+        const resp = await fetch("/api/tryon", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ person_id: state.person, garment_id: state.garment, fit: state.fit }),
+        });
+        data = await resp.json();
+        if (!resp.ok) throw new Error(data.detail || "试衣处理失败");
+      }
+      await showResult(data, isUpload);
+      setStatus("模型就绪", "ok");
+    } catch (err) {
+      setStatus("处理失败", "error");
+      showNotes([String(err.message || err), "可尝试：换一张正面半身照、手臂自然下垂，或换一套服装。"], true);
+      els.stageEmpty.classList.remove("hidden");
+      els.stageEmpty.querySelector("b").textContent = "这次没有生成成功";
+      els.stageEmpty.querySelector("span").textContent = "请查看下方提示后重试";
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function showResult(data, isUpload) {
+    return new Promise((resolve) => {
+      state.result = data;
+      els.afterImg.onload = () => {
+        els.afterLayer.classList.remove("ready");
+        setCompare(50);
+        els.afterLayer.classList.add("ready");
+        els.afterLayer.style.display = "";
+        els.stageEmpty.classList.add("hidden");
+        els.badgeAfter.hidden = false;
+        els.compareRange.hidden = false;
+        els.compareRange.disabled = false;
+        els.compareHandle.hidden = false;
+        resolve();
+      };
+      els.afterImg.onerror = () => resolve();
+      els.afterImg.src = data.image_url;
+      els.chipSize.textContent = `${data.width} × ${data.height}`;
+      els.chipTime.textContent = `耗时 ${data.elapsed_ms} ms`;
+      const sourceLabels = {
+        "official-parse": "解析 · 官方图",
+        "onnx-cloth": "解析 · ONNX 上装",
+        "multiclass-fallback": "解析 · 轻量回退",
+      };
+      els.chipSource.textContent = sourceLabels[data.mask_source] || "解析 · 人体分割";
+      updateMetrics(data.metrics || {});
+      const notes = data.notes && data.notes.length ? data.notes : ["生成完成，可拖动对比条查看原图与换装效果。"];
+      if (isUpload && data.mask_source !== "onnx-cloth") {
+        notes.push("上传照片未提供解析图时，旧衣识别依赖轻量人体解析，边缘可能稍粗。");
+      }
+      showNotes(notes, false);
+    });
+  }
+
+  function clearResult() {
+    state.result = null;
+    els.afterImg.removeAttribute("src");
+    els.afterLayer.style.display = "none";
+    els.badgeAfter.hidden = true;
+    els.compareRange.hidden = true;
+    els.compareRange.disabled = true;
+    els.compareHandle.hidden = true;
+    els.stageEmpty.classList.remove("hidden");
+    els.chipSize.textContent = "未生成";
+    els.chipTime.textContent = "耗时 –";
+    els.chipSource.textContent = "解析 –";
+    for (const k of ["Composite", "Keypoint", "Fit", "Removed", "Protect"]) {
+      $("m" + k).textContent = "–";
+      $("b" + k).style.width = "0%";
+    }
+  }
+
+  function updateMetrics(m) {
+    const map = {
+      Composite: m.composite ?? 0, Keypoint: m.keypoint ?? 0, Fit: m.fit ?? 0,
+      Removed: m.old_removed ?? 0, Protect: m.protect ?? 0,
+    };
+    for (const [k, v] of Object.entries(map)) {
+      $("m" + k).textContent = Number(v).toFixed(1) + "%";
+      $("b" + k).style.width = Math.max(0, Math.min(100, Number(v))) + "%";
+    }
+  }
+
+  function showNotes(items, isError) {
+    els.notesBox.style.background = isError ? "linear-gradient(180deg, #fff4f4, #fffafa)" : "";
+    els.notesBox.style.borderColor = isError ? "#ffd6d6" : "";
+    els.notesList.innerHTML = items.map((s) => `<li>${escapeHtml(String(s))}</li>`).join("");
+  }
+
+  function setCompare(pct) {
+    const p = Math.max(0, Math.min(100, Number(pct)));
+    els.compareRange.value = String(p);
+    els.afterLayer.style.clipPath = `inset(0 0 0 ${p}%)`;
+    els.compareHandle.style.left = p + "%";
+  }
+
+  /* ---------------- 工具 ---------------- */
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  }
+  function escapeAttr(s) { return escapeHtml(s).replace(/`/g, "&#96;"); }
+
+  /* ---------------- 事件绑定 ---------------- */
+  els.chooseFile.addEventListener("click", (e) => { e.stopPropagation(); els.fileInput.click(); });
+  els.fileInput.addEventListener("change", () => { handleFiles(els.fileInput.files); els.fileInput.value = ""; });
+  els.uploadFile.querySelector("img").addEventListener("click", () => els.fileInput.click());
+  els.dropZone.addEventListener("click", (e) => {
+    if (e.target.closest("button")) return;
+    els.fileInput.click();
+  });
+  els.dropZone.addEventListener("dragover", (e) => { e.preventDefault(); els.dropZone.classList.add("dragover"); });
+  els.dropZone.addEventListener("dragleave", () => els.dropZone.classList.remove("dragover"));
+  els.dropZone.addEventListener("drop", (e) => {
+    e.preventDefault(); els.dropZone.classList.remove("dragover");
+    handleFiles(e.dataTransfer.files);
+  });
+  els.clearUpload.addEventListener("click", () => {
+    if (state.uploadUrl) URL.revokeObjectURL(state.uploadUrl);
+    state.uploadUrl = null; state.uploadFile = null; state.parseFile = null;
+    els.uploadFile.hidden = true; els.fileInput.value = ""; els.parseInput.value = ""; els.parseName.textContent = "未选择";
+    const p = state.catalog && state.catalog.persons[0];
+    if (p) selectPresetPerson(p.id);
+  });
+  els.parseInput.addEventListener("change", () => {
+    state.parseFile = els.parseInput.files && els.parseInput.files[0] || null;
+    els.parseName.textContent = state.parseFile ? state.parseFile.name : "未选择";
+  });
+  els.fitRange.addEventListener("input", () => {
+    const v = Number(els.fitRange.value);
+    state.fit = v / 100;
+    els.fitLabel.textContent = v === 100 ? "标准" : (v < 100 ? `收紧 ${v}%` : `放大 ${v}%`);
+  });
+  els.generateBtn.addEventListener("click", () => runTryOn(false));
+  els.compareRange.addEventListener("input", () => setCompare(els.compareRange.value));
+  els.garmentFilters.addEventListener("click", (e) => {
+    const chip = e.target.closest(".filter-chip");
+    if (!chip) return;
+    state.garmentFilter = chip.dataset.filter || "all";
+    state.garmentPage = 1;
+    for (const c of els.garmentFilters.querySelectorAll(".filter-chip")) {
+      c.classList.toggle("active", c === chip);
+      c.setAttribute("aria-selected", c === chip ? "true" : "false");
+    }
+    renderGarments();
+  });
+  els.garmentSearch.addEventListener("input", () => {
+    state.garmentQuery = els.garmentSearch.value || "";
+    state.garmentPage = 1;
+    renderGarments();
+  });
+  els.garmentPager.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-page]");
+    if (!btn || btn.disabled) return;
+    const page = Number(btn.dataset.page);
+    if (!Number.isFinite(page)) return;
+    state.garmentPage = Math.min(Math.max(1, page), state.garmentTotalPages);
+    renderGarments();
+  });
+
+  // 在结果图上拖动比较
+  const stage = $("stage");
+  let dragging = false;
+  function stagePct(clientX) {
+    const r = stage.getBoundingClientRect();
+    return ((clientX - r.left) / r.width) * 100;
+  }
+  function startDrag(e) {
+    if (!state.result) return;
+    dragging = true;
+    if (e.pointerId != null) stage.setPointerCapture?.(e.pointerId);
+    setCompare(stagePct(e.clientX));
+  }
+  function moveDrag(e) { if (dragging && state.result) setCompare(stagePct(e.clientX)); }
+  function endDrag() { dragging = false; }
+  stage.addEventListener("pointerdown", startDrag);
+  stage.addEventListener("pointermove", moveDrag);
+  stage.addEventListener("pointerup", endDrag);
+  stage.addEventListener("pointercancel", endDrag);
+
+  els.openCamera.addEventListener("click", openCamera);
+  els.closeCamera.addEventListener("click", closeCamera);
+  els.snapBtn.addEventListener("click", snapCamera);
+  els.switchCamera.addEventListener("click", async () => {
+    state.facing = state.facing === "user" ? "environment" : "user";
+    await startCamera();
+  });
+  els.cameraModal.addEventListener("click", (e) => { if (e.target === els.cameraModal) closeCamera(); });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !els.cameraModal.hidden) closeCamera(); });
+  window.addEventListener("beforeunload", () => { stopCamera(); if (state.uploadUrl) URL.revokeObjectURL(state.uploadUrl); });
+
+  loadCatalog();
+})();

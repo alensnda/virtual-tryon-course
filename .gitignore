@@ -1,5 +1,10 @@
 __pycache__/
 *.py[cod]
 output/
+runs/
+.venv/
 .idea/
 .vscode/
+# 大体积二进制：模型与内网穿透工具不入库（deploy.py 会按需下载）
+models/*.onnx
+tools/bin/
